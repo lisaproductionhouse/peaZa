@@ -1,0 +1,382 @@
+//! Bộ đo RAM nhẹ — Bước 0 của lộ trình tối ưu RAM peaZa.
+//!
+//! Ghi định kỳ (mặc định mỗi 60 giây, mẫu đầu sau 15 giây) vào `app.log` một dòng `[ram-probe]` gồm:
+//! - Working Set / Private bytes / số luồng của tiến trình (Windows: `K32GetProcessMemoryInfo` +
+//!   Toolhelp32; Linux: `/proc/self/status`);
+//! - dung lượng từng kho cache ảnh đã giải mã (`media_cache::stats`);
+//! - bộ nhớ SQLite đang giữ (`sqlite3_memory_used`);
+//! - số byte heap Rust đang sống (`rust_heap=`) — chỉ khi build với `--features ram-probe`.
+//!
+//! Không đổi hành vi ứng dụng; chi phí ≈ 0 (một luồng ngủ gần như cả đời).
+//! Biến môi trường: `PEAZA_RAM_PROBE=0` tắt hẳn; `PEAZA_RAM_PROBE_SECS=<5..3600>` đổi chu kỳ.
+//!
+//! Cách đọc số liệu: `private` − (tổng cache ảnh + `sqlite` + `rust_heap`) ≈ phần nằm ngoài tầm
+//! kiểm soát trực tiếp (driver GPU/D3D11, mã chương trình, stack, heap C của OpenSSL…).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+const DEFAULT_INTERVAL_SECS: u64 = 60;
+const FIRST_SAMPLE_DELAY_SECS: u64 = 15;
+
+static START: OnceLock<Instant> = OnceLock::new();
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Bật mặc định; `PEAZA_RAM_PROBE=0|off|false` để tắt.
+fn enabled() -> bool {
+    !matches!(
+        std::env::var("PEAZA_RAM_PROBE")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("0") | Some("off") | Some("false")
+    )
+}
+
+fn interval() -> Duration {
+    let secs = std::env::var("PEAZA_RAM_PROBE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_INTERVAL_SECS)
+        .clamp(5, 3600);
+    Duration::from_secs(secs)
+}
+
+/// Khởi động luồng đo nền (gọi một lần, sau khi đã giữ khoá single-instance).
+pub fn start() {
+    if !enabled() || STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    START.get_or_init(Instant::now);
+    log_now("boot");
+    let every = interval();
+    let _ = std::thread::Builder::new()
+        .name("peaza-ram-probe".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(FIRST_SAMPLE_DELAY_SECS));
+            loop {
+                log_now("periodic");
+                std::thread::sleep(every);
+            }
+        });
+}
+
+/// Ghi ngay một mẫu có gắn nhãn (ví dụ trước/sau khi thu gọn RAM ở khay hệ thống).
+pub fn log_now(tag: &str) {
+    if !enabled() {
+        return;
+    }
+    START.get_or_init(Instant::now);
+    tracing::info!("{}", snapshot_line(tag));
+}
+
+fn mb(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / (1024.0 * 1024.0))
+}
+
+fn opt_mb(v: Option<u64>) -> String {
+    v.map_or_else(|| "n/a".to_string(), mb)
+}
+
+fn snapshot_line(tag: &str) -> String {
+    let up = START.get().map(|t| t.elapsed().as_secs()).unwrap_or(0);
+    let m = read_process_memory();
+    let c = crate::app::media_cache::stats();
+    let (sqlite_used, sqlite_peak) = zalo_app::db::sqlite_memory_usage();
+    let mut line = format!(
+        "[ram-probe] tag={tag} up={up}s ws={}MB(peak {}) private={}MB commit_peak={}MB threads={} \
+         | img avatar={}/{}MB media={}/{}MB lightbox={}/{}MB emoji={}/{}MB sticker={}/{}MB \
+         hover_gif={}MB drops={} | sqlite={}MB(peak {})",
+        opt_mb(m.working_set),
+        opt_mb(m.peak_working_set),
+        opt_mb(m.private),
+        opt_mb(m.peak_commit),
+        m.threads.map_or_else(|| "n/a".to_string(), |t| t.to_string()),
+        c.avatars.0,
+        mb(c.avatars.1 as u64),
+        c.media.0,
+        mb(c.media.1 as u64),
+        c.lightbox_hd.0,
+        mb(c.lightbox_hd.1 as u64),
+        c.emojis.0,
+        mb(c.emojis.1 as u64),
+        c.stickers.0,
+        mb(c.stickers.1 as u64),
+        mb(c.hover_gif_bytes as u64),
+        c.pending_drops,
+        mb(sqlite_used.max(0) as u64),
+        mb(sqlite_peak.max(0) as u64),
+    );
+    if let Some((live, peak)) = rust_heap_bytes() {
+        line.push_str(&format!(" | rust_heap={}MB(peak {})", mb(live), mb(peak)));
+    }
+    line
+}
+
+/// Số liệu RAM của tiến trình (`None` = nền tảng không hỗ trợ / không đọc được).
+#[derive(Clone, Copy, Debug, Default)]
+struct ProcMem {
+    working_set: Option<u64>,
+    peak_working_set: Option<u64>,
+    private: Option<u64>,
+    peak_commit: Option<u64>,
+    threads: Option<u32>,
+}
+
+#[cfg(target_os = "windows")]
+fn read_process_memory() -> ProcMem {
+    win::read()
+}
+
+#[cfg(target_os = "linux")]
+fn read_process_memory() -> ProcMem {
+    linux::read()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn read_process_memory() -> ProcMem {
+    ProcMem::default()
+}
+
+// ---------------------------------------------------------------------------
+// Windows: khai báo FFI tối thiểu (không phụ thuộc feature của `windows-sys`)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "windows")]
+mod win {
+    use super::ProcMem;
+    use std::ffi::c_void;
+    use std::mem::size_of;
+
+    /// `PROCESS_MEMORY_COUNTERS_EX` (psapi.h).
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct ProcessMemoryCountersEx {
+        cb: u32,
+        PageFaultCount: u32,
+        PeakWorkingSetSize: usize,
+        WorkingSetSize: usize,
+        QuotaPeakPagedPoolUsage: usize,
+        QuotaPagedPoolUsage: usize,
+        QuotaPeakNonPagedPoolUsage: usize,
+        QuotaNonPagedPoolUsage: usize,
+        PagefileUsage: usize,
+        PeakPagefileUsage: usize,
+        PrivateUsage: usize,
+    }
+
+    /// `THREADENTRY32` (tlhelp32.h).
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct ThreadEntry32 {
+        dwSize: u32,
+        cntUsage: u32,
+        th32ThreadID: u32,
+        th32OwnerProcessID: u32,
+        tpBasePri: i32,
+        tpDeltaPri: i32,
+        dwFlags: u32,
+    }
+
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetCurrentProcessId() -> u32;
+        fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            counters: *mut ProcessMemoryCountersEx,
+            cb: u32,
+        ) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> *mut c_void;
+        fn Thread32First(snapshot: *mut c_void, entry: *mut ThreadEntry32) -> i32;
+        fn Thread32Next(snapshot: *mut c_void, entry: *mut ThreadEntry32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    pub fn read() -> ProcMem {
+        let mut out = ProcMem::default();
+        // SAFETY: cấu trúc `repr(C)` toàn số nguyên, khởi tạo bằng 0 rồi đặt `cb` đúng kích thước;
+        // `GetCurrentProcess` trả handle giả của tiến trình hiện tại (không cần đóng).
+        unsafe {
+            let mut c: ProcessMemoryCountersEx = std::mem::zeroed();
+            let cb = size_of::<ProcessMemoryCountersEx>() as u32;
+            c.cb = cb;
+            if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, cb) != 0 {
+                out.working_set = Some(c.WorkingSetSize as u64);
+                out.peak_working_set = Some(c.PeakWorkingSetSize as u64);
+                out.private = Some(c.PrivateUsage as u64);
+                out.peak_commit = Some(c.PeakPagefileUsage as u64);
+            }
+        }
+        out.threads = thread_count();
+        out
+    }
+
+    /// Đếm luồng của tiến trình hiện tại bằng ảnh chụp Toolhelp32 (liệt kê luồng toàn hệ thống).
+    fn thread_count() -> Option<u32> {
+        // SAFETY: handle snapshot được kiểm tra hợp lệ và luôn đóng; `dwSize` đặt đúng trước khi gọi.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snap.is_null() || snap as isize == -1 {
+                return None;
+            }
+            let pid = GetCurrentProcessId();
+            let mut entry = ThreadEntry32 {
+                dwSize: size_of::<ThreadEntry32>() as u32,
+                cntUsage: 0,
+                th32ThreadID: 0,
+                th32OwnerProcessID: 0,
+                tpBasePri: 0,
+                tpDeltaPri: 0,
+                dwFlags: 0,
+            };
+            let mut count = 0u32;
+            let mut more = Thread32First(snap, &mut entry) != 0;
+            while more {
+                if entry.th32OwnerProcessID == pid {
+                    count += 1;
+                }
+                more = Thread32Next(snap, &mut entry) != 0;
+            }
+            CloseHandle(snap);
+            Some(count)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linux (phát triển): /proc/self/status
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::ProcMem;
+
+    fn kib_field(status: &str, key: &str) -> Option<u64> {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(key))
+            .and_then(|rest| {
+                rest.trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .map(|kb| kb * 1024)
+    }
+
+    pub fn read() -> ProcMem {
+        let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+            return ProcMem::default();
+        };
+        ProcMem {
+            working_set: kib_field(&status, "VmRSS:"),
+            peak_working_set: kib_field(&status, "VmHWM:"),
+            private: kib_field(&status, "RssAnon:"),
+            peak_commit: None,
+            threads: status
+                .lines()
+                .find_map(|l| l.strip_prefix("Threads:"))
+                .and_then(|v| v.trim().parse::<u32>().ok()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Đếm heap Rust (chỉ khi build `--features ram-probe`)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "ram-probe")]
+use std::alloc::{GlobalAlloc, Layout};
+
+#[cfg(feature = "ram-probe")]
+static LIVE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(feature = "ram-probe")]
+static PEAK_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `GlobalAlloc` bọc `mimalloc` và đếm số byte đang sống + đỉnh. Chỉ được đăng ký làm
+/// `#[global_allocator]` khi bật feature `ram-probe` (xem `main.rs`); bản thường không tốn gì.
+#[cfg(feature = "ram-probe")]
+pub struct CountingAlloc;
+
+#[cfg(feature = "ram-probe")]
+#[inline]
+fn note_grow(by: usize) {
+    let now = LIVE_BYTES.fetch_add(by, Ordering::Relaxed).wrapping_add(by);
+    PEAK_BYTES.fetch_max(now, Ordering::Relaxed);
+}
+
+#[cfg(feature = "ram-probe")]
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let p = mimalloc::MiMalloc.alloc(layout);
+        if !p.is_null() {
+            note_grow(layout.size());
+        }
+        p
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let p = mimalloc::MiMalloc.alloc_zeroed(layout);
+        if !p.is_null() {
+            note_grow(layout.size());
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        mimalloc::MiMalloc.dealloc(ptr, layout);
+        LIVE_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let p = mimalloc::MiMalloc.realloc(ptr, layout, new_size);
+        if !p.is_null() {
+            if new_size >= layout.size() {
+                note_grow(new_size - layout.size());
+            } else {
+                LIVE_BYTES.fetch_sub(layout.size() - new_size, Ordering::Relaxed);
+            }
+        }
+        p
+    }
+}
+
+#[cfg(feature = "ram-probe")]
+fn rust_heap_bytes() -> Option<(u64, u64)> {
+    Some((
+        LIVE_BYTES.load(Ordering::Relaxed) as u64,
+        PEAK_BYTES.load(Ordering::Relaxed) as u64,
+    ))
+}
+
+#[cfg(not(feature = "ram-probe"))]
+fn rust_heap_bytes() -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mb_formats_with_one_decimal() {
+        assert_eq!(mb(0), "0.0");
+        assert_eq!(mb(1024 * 1024), "1.0");
+        assert_eq!(mb(1536 * 1024), "1.5");
+        assert_eq!(opt_mb(None), "n/a");
+    }
+
+    #[test]
+    fn snapshot_line_has_all_sections() {
+        let line = snapshot_line("test");
+        for needle in ["[ram-probe]", "tag=test", "ws=", "private=", "| img ", "| sqlite="] {
+            assert!(line.contains(needle), "thiếu `{needle}` trong: {line}");
+        }
+    }
+}
