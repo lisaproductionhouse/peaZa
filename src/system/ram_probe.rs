@@ -7,6 +7,10 @@
 //! - bộ nhớ SQLite đang giữ (`sqlite3_memory_used`);
 //! - số byte heap Rust đang sống (`rust_heap=`) — chỉ khi build với `--features ram-probe`.
 //!
+//! Thêm dòng `[ram-map]` (Windows x64) — bản đồ vùng nhớ kiểu VMMap: tổng commit theo loại
+//! (private/mapped/image) và 10 khối private commit lớn nhất (`*rust-heap` = khối chứa heap Rust).
+//! Ghi ở mẫu đầu, mỗi 10 mẫu định kỳ và sau `tray-trim:after`.
+//!
 //! Không đổi hành vi ứng dụng; chi phí ≈ 0 (một luồng ngủ gần như cả đời).
 //! Biến môi trường: `PEAZA_RAM_PROBE=0` tắt hẳn; `PEAZA_RAM_PROBE_SECS=<5..3600>` đổi chu kỳ.
 //!
@@ -56,8 +60,13 @@ pub fn start() {
         .stack_size(256 * 1024)
         .spawn(move || {
             std::thread::sleep(Duration::from_secs(FIRST_SAMPLE_DELAY_SECS));
+            let mut n: u32 = 0;
             loop {
                 log_now("periodic");
+                if n % 10 == 0 {
+                    log_map("periodic");
+                }
+                n = n.wrapping_add(1);
                 std::thread::sleep(every);
             }
         });
@@ -70,6 +79,46 @@ pub fn log_now(tag: &str) {
     }
     START.get_or_init(Instant::now);
     tracing::info!("{}", snapshot_line(tag));
+}
+
+/// Ghi một dòng `[ram-map]` (chỉ Windows x64; nơi khác không làm gì).
+pub fn log_map(tag: &str) {
+    if !enabled() {
+        return;
+    }
+    #[cfg(all(target_os = "windows", target_pointer_width = "64"))]
+    {
+        match vmap::summarize() {
+            Some(s) => {
+                let top = s
+                    .top
+                    .iter()
+                    .map(|(base, commit, total, rust)| {
+                        format!(
+                            "0x{base:x}={}MB/{}MB{}",
+                            mb(*commit as u64),
+                            mb(*total as u64),
+                            if *rust { "*rust-heap" } else { "" }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                tracing::info!(
+                    "[ram-map] tag={tag} private_commit={}MB private_reserve={}MB mapped={}MB image={}MB regions={} | top_private: {top}",
+                    mb(s.private_commit as u64),
+                    mb(s.private_reserve as u64),
+                    mb(s.mapped_commit as u64),
+                    mb(s.image_commit as u64),
+                    s.regions,
+                );
+            }
+            None => tracing::info!("[ram-map] tag={tag} không đọc được bản đồ vùng nhớ"),
+        }
+    }
+    #[cfg(not(all(target_os = "windows", target_pointer_width = "64")))]
+    {
+        let _ = tag;
+    }
 }
 
 fn mb(bytes: u64) -> String {
@@ -245,6 +294,139 @@ mod win {
             CloseHandle(snap);
             Some(count)
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows x64: bản đồ vùng nhớ bằng VirtualQuery (tương tự VMMap)
+// ---------------------------------------------------------------------------
+
+#[cfg(all(target_os = "windows", target_pointer_width = "64"))]
+mod vmap {
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+
+    /// `MEMORY_BASIC_INFORMATION` (bản 64-bit, có `PartitionId`).
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct MemoryBasicInformation {
+        BaseAddress: *mut c_void,
+        AllocationBase: *mut c_void,
+        AllocationProtect: u32,
+        PartitionId: u16,
+        RegionSize: usize,
+        State: u32,
+        Protect: u32,
+        Type: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn VirtualQuery(
+            address: *const c_void,
+            buffer: *mut MemoryBasicInformation,
+            length: usize,
+        ) -> usize;
+    }
+
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const MEM_PRIVATE: u32 = 0x2_0000;
+    const MEM_MAPPED: u32 = 0x4_0000;
+    const MEM_IMAGE: u32 = 0x100_0000;
+    const USER_SPACE_END: usize = 0x0000_7FFF_FFFE_FFFF;
+
+    #[derive(Default, Clone, Copy)]
+    struct Agg {
+        commit: usize,
+        reserve: usize,
+    }
+
+    pub struct Summary {
+        pub private_commit: usize,
+        pub private_reserve: usize,
+        pub mapped_commit: usize,
+        pub image_commit: usize,
+        pub regions: u32,
+        /// `(địa chỉ gốc, commit, commit+reserve, có chứa heap Rust)`, giảm dần theo commit.
+        pub top: Vec<(usize, usize, usize, bool)>,
+    }
+
+    pub fn summarize() -> Option<Summary> {
+        // Địa chỉ một khối do allocator Rust cấp: dùng để nhận ra khối arena của heap Rust.
+        let probe = Box::new(0u64);
+        let rust_addr = &*probe as *const u64 as usize;
+
+        let mut per_base: HashMap<usize, Agg> = HashMap::new();
+        let mut sum = Summary {
+            private_commit: 0,
+            private_reserve: 0,
+            mapped_commit: 0,
+            image_commit: 0,
+            regions: 0,
+            top: Vec::new(),
+        };
+        let mut rust_base = 0usize;
+
+        // SAFETY: `VirtualQuery` chỉ đọc siêu dữ liệu vùng nhớ; `mbi` là cấu trúc `repr(C)` toàn số
+        // nguyên/con trỏ khởi tạo bằng 0, độ dài truyền vào đúng bằng kích thước của nó.
+        unsafe {
+            let mut mbi: MemoryBasicInformation = zeroed();
+            let mut addr: usize = 0x1_0000;
+            while addr < USER_SPACE_END {
+                let got = VirtualQuery(
+                    addr as *const c_void,
+                    &mut mbi,
+                    size_of::<MemoryBasicInformation>(),
+                );
+                if got == 0 || mbi.RegionSize == 0 {
+                    break;
+                }
+                let base = mbi.BaseAddress as usize;
+                let abase = mbi.AllocationBase as usize;
+                let size = mbi.RegionSize;
+                if base <= rust_addr && rust_addr < base.saturating_add(size) {
+                    rust_base = abase;
+                }
+                sum.regions += 1;
+                match mbi.State {
+                    MEM_COMMIT => match mbi.Type {
+                        MEM_PRIVATE => {
+                            sum.private_commit += size;
+                            per_base.entry(abase).or_default().commit += size;
+                        }
+                        MEM_MAPPED => sum.mapped_commit += size,
+                        MEM_IMAGE => sum.image_commit += size,
+                        _ => {}
+                    },
+                    MEM_RESERVE => {
+                        if mbi.Type == MEM_PRIVATE {
+                            sum.private_reserve += size;
+                            per_base.entry(abase).or_default().reserve += size;
+                        }
+                    }
+                    _ => {}
+                }
+                addr = match base.checked_add(size) {
+                    Some(next) if next > addr => next,
+                    _ => break,
+                };
+            }
+        }
+        drop(probe);
+
+        let mut list: Vec<(usize, Agg)> = per_base
+            .into_iter()
+            .filter(|(_, a)| a.commit > 0)
+            .collect();
+        list.sort_by(|a, b| b.1.commit.cmp(&a.1.commit));
+        sum.top = list
+            .into_iter()
+            .take(10)
+            .map(|(base, a)| (base, a.commit, a.commit + a.reserve, base == rust_base))
+            .collect();
+        Some(sum)
     }
 }
 

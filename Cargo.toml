@@ -12,9 +12,9 @@ exclude = [
 name = "peaZa"
 version = "1.2.0"
 edition = "2021"
-description = "Zalux Rush - native desktop client for Zalo"
+description = "peaZa Rush - native desktop client for Zalo"
 license = "GPL-3.0-only"
-authors = ["Zalux Contributors"]
+authors = ["peaZa Contributors"]
 repository = "https://github.com/todo-laterx/peaZa"
 
 [dependencies]
@@ -81,13 +81,13 @@ ram-probe = []
 
 [package.metadata.deb]
 name = "peaZa"
-maintainer = "Zalux Contributors"
+maintainer = "peaZa Contributors"
 section = "net"
 priority = "optional"
 depends = "$auto, libvulkan1, libwayland-client0, libxkbcommon0"
 recommends = "ffmpeg"
 extended-description = """\
-Zalux Rush is a native GPU-accelerated Rust desktop client for Zalo built with GPUI, \
+peaZa Rush is a native GPU-accelerated Rust desktop client for Zalo built with GPUI, \
 supporting smooth native rendering, 1-1 & group audio/video calls, sync-v2 history, \
 ZStyle/RTF messages, interactive polls, and floating incoming call alerts."""
 assets = [

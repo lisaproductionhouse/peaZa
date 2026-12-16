@@ -1,4 +1,4 @@
-//! Zalux Rush — Native 120Hz GPU-accelerated Zalo desktop client (GPUI + zalo-core/zalo-app).
+//! peaZa Rush — Native 120Hz GPU-accelerated Zalo desktop client (GPUI + zalo-core/zalo-app).
 #![cfg_attr(
     all(target_os = "windows", not(debug_assertions)),
     windows_subsystem = "windows"
@@ -12,6 +12,13 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(feature = "ram-probe")]
 #[global_allocator]
 static GLOBAL: system::ram_probe::CountingAlloc = system::ram_probe::CountingAlloc;
+
+/// Thế hệ của vòng thu gọn RAM ở khay: mỗi lần đóng cửa sổ xuống khay tăng 1; vòng cũ thấy lệch thì tự dừng.
+static TRAY_TRIM_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Sau khi đóng xuống khay bao lâu thì thu gọn RAM (giây).
+const TRAY_TRIM_DELAY_SECS: u64 = 10;
+/// Trong lúc còn ở khay, thu lại working set mỗi bấy nhiêu giây (nền vẫn chạm lại một số trang).
+const TRAY_RETRIM_EVERY_SECS: u64 = 60;
 
 #[allow(dead_code)]
 mod api;
@@ -409,11 +416,13 @@ fn main() {
 
     // `QuitMode::Explicit`: bắt buộc trên Linux để GPUI KHÔNG tự gọi `cx.quit()` khi bấm X đóng
     // cửa sổ cuối cùng — Zalux mặc định thu gọn xuống khay hệ thống và chỉ thoát hẳn từ menu tray.
+    system::ram_probe::log_now("startup:pre-gpui");
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
         .with_assets(ui::icons::ZaluxAssets)
         .run(move |cx: &mut App| {
         gpui_component::init(cx);
+        system::ram_probe::log_now("startup:gpui-ready");
 
         // Nạp sẵn bộ font OFL (Inter + Be Vietnam Pro) cho tuỳ chọn đổi font tức thì trong Cài đặt.
         if let Err(err) = cx.text_system().add_fonts(ui::theme::bundled_ui_fonts()) {
@@ -421,6 +430,7 @@ fn main() {
         } else {
             tracing::info!("[ui-font] đã nạp bộ font OFL (Inter + Be Vietnam Pro, 8 faces)");
         }
+        system::ram_probe::log_now("startup:ui-fonts");
 
         // Nạp bộ font màu `sbix` "Zalo Emoji" tổng hợp trực tiếp từ sprite Zalo để mọi ô nhập
         // (`composer` gõ `:D`, `:)`, `:))`…) và text thuần hiển thị 100% đúng bộ emoji Zalo.
@@ -438,6 +448,8 @@ fn main() {
                 tracing::info!("[emoji-font] đã nạp bộ font Zalo Emoji (sbix) thành công");
             }
         }
+
+        system::ram_probe::log_now("startup:emoji-font");
 
         // Khởi tạo thông số màn hình ban đầu từ màn hình chính (sẽ cập nhật scale thực khi mở window).
         app::set_display_info(app::DisplayInfo {
@@ -689,12 +701,19 @@ fn main() {
                         cx.quit();
                     }
                 } else if cx.windows().is_empty() {
-                    // Đang thu gọn xuống khay hệ thống: đợi 45s nếu người dùng chưa mở lại thì mới
-                    // thu gọn RAM có chọn lọc (giữ avatar + emoji + ảnh màn hình gần nhất để mở lại 0ms).
+                    // Đang thu gọn xuống khay hệ thống: đợi `TRAY_TRIM_DELAY_SECS` nếu người dùng chưa
+                    // mở lại thì mới thu gọn RAM có chọn lọc (giữ avatar + emoji + ảnh màn hình gần nhất
+                    // để mở lại 0ms), rồi trả working set về cho hệ điều hành và giữ nó thấp (thu lại mỗi
+                    // `TRAY_RETRIM_EVERY_SECS`) cho tới khi cửa sổ được mở lại.
+                    let trim_gen =
+                        TRAY_TRIM_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                     cx.spawn(async move |cx: &mut AsyncApp| {
                         cx.background_executor()
-                            .timer(std::time::Duration::from_secs(45))
+                            .timer(std::time::Duration::from_secs(TRAY_TRIM_DELAY_SECS))
                             .await;
+                        if TRAY_TRIM_GEN.load(std::sync::atomic::Ordering::SeqCst) != trim_gen {
+                            return;
+                        }
                         let should_shrink = cx
                             .update(|cx| {
                                 if cx.windows().is_empty() && !system::is_quitting() {
@@ -711,7 +730,10 @@ fn main() {
                                 let _ = tokio::task::spawn_blocking(|| {
                                     api::shrink_db_memory();
                                     app::media_cache::purge_allocator_memory();
+                                    let trimmed = system::memory::trim_working_set();
+                                    tracing::debug!("[ram] trim_working_set={trimmed}");
                                     system::ram_probe::log_now("tray-trim:after");
+                                    system::ram_probe::log_map("tray-trim:after");
                                 })
                                 .await;
                             })
@@ -719,6 +741,29 @@ fn main() {
                             tracing::info!(
                                 "[ram] đã thu gọn RAM ở chế độ khay hệ thống (drop_image={dropped}, db_shrink=true)"
                             );
+                            // Còn ở khay: nền (WebSocket, đồng bộ, làm mới định kỳ) vẫn chạm lại một số
+                            // trang nên working set nhích lên dần; thu lại định kỳ cho tới khi mở cửa sổ.
+                            loop {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_secs(TRAY_RETRIM_EVERY_SECS))
+                                    .await;
+                                if TRAY_TRIM_GEN.load(std::sync::atomic::Ordering::SeqCst) != trim_gen {
+                                    break;
+                                }
+                                let still_hidden = cx
+                                    .update(|cx| cx.windows().is_empty() && !system::is_quitting());
+                                if !still_hidden {
+                                    break;
+                                }
+                                let _ = app::spawn_bg(async move {
+                                    let _ = tokio::task::spawn_blocking(|| {
+                                        app::media_cache::purge_allocator_memory();
+                                        system::memory::trim_working_set();
+                                    })
+                                    .await;
+                                })
+                                .await;
+                            }
                         }
                     })
                     .detach();
@@ -736,6 +781,7 @@ fn main() {
             cx,
         );
         cx.activate(true);
+        system::ram_probe::log_now("startup:window-opened");
     });
 
     drop(_tokio_guard);

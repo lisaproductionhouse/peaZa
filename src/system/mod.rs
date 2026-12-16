@@ -4,6 +4,7 @@
 
 pub mod appicon;
 pub mod dock_badge;
+pub mod memory;
 pub mod notification;
 pub mod portable;
 pub mod ram_probe;

@@ -386,7 +386,7 @@ pub fn release_after_lightbox() {
     enqueue_drops(dropped);
 }
 
-/// Thu gọn RAM có chọn lọc khi app ẩn xuống khay hệ thống lâu (> 45s):
+/// Thu gọn RAM có chọn lọc khi app ẩn xuống khay hệ thống lâu (> `TRAY_TRIM_DELAY_SECS`, hiện 10s, ở `main.rs`):
 /// - Xả sạch ảnh HD Lightbox, cắt gọn sticker xuống 6 MB và ảnh chat xuống 12 MB
 /// - GIỮ NGUYÊN avatar (10 MB) + emoji + ~8–12 ảnh đang xem gần nhất để mở lại từ tray 0ms không chớp!
 pub fn trim_for_tray() {
