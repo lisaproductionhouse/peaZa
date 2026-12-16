@@ -1,6 +1,7 @@
-//! Quản lý phiên đăng nhập, xác thực mã QR và lưu trữ khoá phiên qua OS Keyring.
+//! Quản lý phiên đăng nhập, xác thực mã QR và lưu trữ khoá phiên (Portable: `master_key` nằm trong
+//! `data/vault.key`, xem `crate::vault`).
 //!
-//! - Secret Service: service `me.zalo.lite.unofficial`, user `session`.
+//! - Phiên cũ lưu secret trong OS Keyring không còn được hỗ trợ: cần đăng nhập QR lại.
 //! - Cảnh báo khi chưa thể mã hoá thông tin đăng nhập trong `session.json` cũ.
 //! - Không log `secret_key`/cookie.
 
@@ -16,10 +17,6 @@ use zalo_core::qr::{self, HttpClient};
 
 use crate::core::AppCore;
 
-#[cfg(not(test))]
-const KEYRING_SERVICE: &str = "me.zalo.lite.unofficial";
-#[cfg(not(test))]
-const KEYRING_USER: &str = "session";
 const SESSION_FILE: &str = "session.json";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -29,7 +26,7 @@ struct SessionFile {
     /// Bó `{secret_key, cookies}` đã mã hoá AES-256-GCM bằng `HKDF(master_key, "session-v1")` (AAD = `uid`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     encrypted_secrets: Option<String>,
-    /// Chỉ còn khi OS Keyring không khả dụng (fallback plaintext hoặc phiên cũ trước khi migrate).
+    /// Chỉ còn khi khoá cục bộ `vault.key` không khả dụng (fallback plaintext hoặc phiên cũ trước khi migrate).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     secret_key: Option<String>,
     #[serde(default)]
@@ -47,35 +44,14 @@ pub fn session_path(data_dir: &Path) -> PathBuf {
     data_dir.join(SESSION_FILE)
 }
 
-#[cfg(not(test))]
-fn keyring_entry() -> Result<keyring::Entry, keyring::Error> {
-    keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
-}
-
-/// Đọc secret bản cũ (`user="session"`) từ keyring để migrate mượt sang `master_key_v1`.
+/// Secret bản rất cũ từng nằm trong OS Keyring. Chế độ Portable không đọc OS Keyring nữa nên luôn
+/// `None`: `session.json` cũ thiếu secret sẽ được báo `legacy-session-incomplete` để đăng nhập QR lại.
 fn load_legacy_secret() -> Option<String> {
-    #[cfg(test)]
-    {
-        return None;
-    }
-    #[cfg(not(test))]
-    {
-        let entry = keyring_entry().ok()?;
-        match entry.get_password() {
-            Ok(s) if !s.is_empty() => Some(s),
-            _ => None,
-        }
-    }
+    None
 }
 
-fn clear_legacy_secret() {
-    #[cfg(not(test))]
-    {
-        if let Ok(e) = keyring_entry() {
-            let _ = e.delete_credential();
-        }
-    }
-}
+/// Không còn gì để xoá ở OS Keyring (xem [`load_legacy_secret`]).
+fn clear_legacy_secret() {}
 
 pub(crate) fn peek_session_uid(data_dir: &Path) -> Option<String> {
     read_session(data_dir)
@@ -149,7 +125,7 @@ fn restore_legacy_secrets(
         }
     };
     let migration = master_key
-        .ok_or_else(|| "OS Keyring chưa sẵn sàng".to_string())
+        .ok_or_else(|| "khoá cục bộ vault.key chưa sẵn sàng".to_string())
         .and_then(|key| crate::vault::encrypt_session_secrets(key, &sess.uid, &secret, &cookies))
         .and_then(|enc| {
             sess.encrypted_secrets = Some(enc);

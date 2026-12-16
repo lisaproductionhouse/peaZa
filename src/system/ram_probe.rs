@@ -65,6 +65,7 @@ pub fn start() {
                 log_now("periodic");
                 if n % 10 == 0 {
                     log_map("periodic");
+                    log_census("periodic");
                 }
                 n = n.wrapping_add(1);
                 std::thread::sleep(every);
@@ -79,6 +80,15 @@ pub fn log_now(tag: &str) {
     }
     START.get_or_init(Instant::now);
     tracing::info!("{}", snapshot_line(tag));
+}
+
+/// Ghi một dòng `[ram-census]`: kích thước các cache JSON/tập hợp lớn của `AppCore`
+/// (danh sách bạn bè thô, trạng thái online, ID đã xoá…). Dùng để biết phần heap Rust nằm ở đâu.
+pub fn log_census(tag: &str) {
+    if !enabled() {
+        return;
+    }
+    tracing::info!("[ram-census] tag={tag} {}", crate::api::memory_census());
 }
 
 /// Ghi một dòng `[ram-map]` (chỉ Windows x64; nơi khác không làm gì).

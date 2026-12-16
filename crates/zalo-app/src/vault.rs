@@ -1,8 +1,9 @@
 //! Kho khoá bảo mật đa nền tảng (Envelope Encryption — Linux / macOS / Windows).
 //!
-//! - Chỉ lưu **duy nhất 1 `master_key` 32 byte (64 ký tự hex)** trong OS Keyring
-//!   (`GNOME Keyring`/`KWallet` trên Linux, `Apple Keychain` trên macOS,
-//!   `Credential Manager` trên Windows — an toàn tuyệt đối dưới hạn mức 2560B của Windows).
+//! - Chỉ lưu **duy nhất 1 `master_key` 32 byte (64 ký tự hex)** trong tệp `vault.key` nằm trong thư
+//!   mục dữ liệu Portable (`data/vault.key`, quyền `0600` trên Unix). Không dùng OS Keyring /
+//!   Credential Manager để chép cả thư mục sang máy khác vẫn mở được phiên và CSDL.
+//!   Đánh đổi: khoá nằm cạnh dữ liệu nên mã hoá chỉ chống đọc tuỳ tiện, không chống người có cả thư mục.
 //! - Từ `master_key`, dùng `HKDF-SHA256` dẫn xuất:
 //!   - `session_key` (`info = "session-v1"`) để mã hoá `{secret_key, cookies}` bằng **AES-256-GCM**
 //!     (AAD = `uid`) ngay trong `session.json`.
@@ -23,10 +24,8 @@ use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
-#[cfg(not(test))]
-const KEYRING_SERVICE: &str = "me.zalo.lite.unofficial";
-#[cfg(not(test))]
-const MASTER_KEY_USER: &str = "master_key_v1";
+/// Tên tệp chứa `master_key` (64 ký tự hex) trong thư mục dữ liệu Portable.
+pub const VAULT_KEY_FILE: &str = "vault.key";
 const HKDF_SALT: &[u8] = b"peaZa-vault-v1";
 const ARGON2_PREFIX: &str = "argon2id$";
 
@@ -34,9 +33,9 @@ const ARGON2_PREFIX: &str = "argon2id$";
 static WARNED_VAULT: AtomicBool = AtomicBool::new(false);
 #[cfg(not(test))]
 static MASTER_KEY_CACHE: OnceLock<Mutex<Option<[u8; 32]>>> = OnceLock::new();
-/// Cờ tường minh cho phép lưu phiên/CSDL dạng không mã hoá khi OS Keyring không khả dụng.
+/// Cờ tường minh cho phép lưu phiên/CSDL dạng không mã hoá khi không đọc/ghi được `vault.key`.
 /// Mặc định `false` ở bản sản phẩm (chỉ giữ phiên trong RAM + cảnh báo UI, 0% âm thầm hạ cấp plaintext).
-/// Trong `#[cfg(test)]` mặc định `true` để tương thích các test đĩa cục bộ không có Keyring thật.
+/// Trong `#[cfg(test)]` mặc định `true` để các test đĩa cục bộ không phải dựng khoá thật.
 static ALLOW_UNENCRYPTED_STORAGE: AtomicBool = AtomicBool::new(cfg!(test));
 static KEYRING_UNAVAILABLE_REASON: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
@@ -44,12 +43,12 @@ fn reason_lock() -> &'static Mutex<Option<String>> {
     KEYRING_UNAVAILABLE_REASON.get_or_init(|| Mutex::new(None))
 }
 
-/// Bật/tắt quyền lưu trữ không mã hoá khi OS Keyring vắng mặt (chỉ bật khi người dùng chủ động xác nhận).
+/// Bật/tắt quyền lưu trữ không mã hoá khi không có khoá cục bộ (chỉ bật khi người dùng chủ động xác nhận).
 pub fn set_allow_unencrypted_storage(allow: bool) {
     ALLOW_UNENCRYPTED_STORAGE.store(allow, Ordering::Release);
 }
 
-/// Kiểm tra xem người dùng có chủ động cho phép lưu không mã hoá khi OS Keyring không khả dụng hay không.
+/// Kiểm tra xem người dùng có chủ động cho phép lưu không mã hoá khi khoá cục bộ không khả dụng hay không.
 pub fn allow_unencrypted_storage() -> bool {
     if ALLOW_UNENCRYPTED_STORAGE.load(Ordering::Acquire) {
         return true;
@@ -64,7 +63,7 @@ pub fn allow_unencrypted_storage() -> bool {
     false
 }
 
-/// Lý do gần nhất khiến OS Keyring không khả dụng (`None` khi Keyring hoạt động bình thường).
+/// Lý do gần nhất khiến khoá cục bộ `vault.key` không khả dụng (`None` khi hoạt động bình thường).
 pub fn keyring_unavailable_reason() -> Option<String> {
     reason_lock().lock().ok().and_then(|g| g.clone())
 }
@@ -92,8 +91,8 @@ fn warn_vault_once(err: &str) {
     record_keyring_unavailable(Some(err.to_string()));
     if !WARNED_VAULT.swap(true, Ordering::Relaxed) {
         eprintln!(
-            "[vault] OS Keyring không khả dụng ({err}); giữ phiên ở chế độ an toàn chỉ lưu RAM \
-             (không tự ý ghi secret/CSDL dạng rõ xuống đĩa). Bật gnome-keyring/KWallet/Credential Manager \
+            "[vault] không đọc/ghi được khoá cục bộ vault.key ({err}); giữ phiên ở chế độ an toàn chỉ lưu RAM \
+             (không tự ý ghi secret/CSDL dạng rõ xuống đĩa). Hãy cấp quyền ghi cho thư mục data \
              hoặc chủ động bật tuỳ chọn lưu không mã hoá trong Cài đặt."
         );
     }
@@ -142,9 +141,9 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Logic lõi đọc/khởi tạo `master_key` 256-bit không bao giờ tự ý ghi đè khoá hiện hữu:
 /// - `read_entry` trả `Ok(Some(hex))`: giải mã 64-hex; nếu hỏng định dạng → trả `Err(...)`,
-///   **TUYỆT ĐỐI KHÔNG** gọi `write_entry` ghi đè khoá đã lưu trong OS Keyring!
-/// - `read_entry` trả `Ok(None)` (chỉ khi `keyring::Error::NoEntry`): sinh CSPRNG 32B mới và lưu.
-/// - `read_entry` trả `Err(e)` (Keyring bị khoá / lỗi DBus / lỗi IO): trả `Err(e)`, không ghi đè.
+///   **TUYỆT ĐỐI KHÔNG** gọi `write_entry` ghi đè khoá đã lưu trong `vault.key`!
+/// - `read_entry` trả `Ok(None)` (chỉ khi tệp chưa tồn tại): sinh CSPRNG 32B mới và lưu.
+/// - `read_entry` trả `Err(e)` (lỗi quyền truy cập / lỗi IO): trả `Err(e)`, không ghi đè.
 pub fn load_or_create_master_key_with(
     read_entry: impl FnOnce() -> Result<Option<String>, String>,
     write_entry: impl FnOnce(&str) -> Result<(), String>,
@@ -153,7 +152,7 @@ pub fn load_or_create_master_key_with(
         Some(hex) => decode_hex(&hex)
             .and_then(|v| <[u8; 32]>::try_from(v).ok())
             .ok_or_else(|| {
-                "master_key_v1 trong OS Keyring hỏng định dạng (cần đúng 64 ký tự hex) — từ chối ghi đè khoá hiện hữu"
+                "vault.key hỏng định dạng (cần đúng 64 ký tự hex) — từ chối ghi đè khoá hiện hữu"
                     .to_string()
             }),
         None => {
@@ -165,11 +164,69 @@ pub fn load_or_create_master_key_with(
     }
 }
 
-/// Đọc hoặc khởi tạo `master_key` 256-bit trong OS Keyring, trả `Result` chi tiết khi lỗi.
+/// Đường dẫn tệp khoá Portable: `<data_dir>/vault.key`.
+#[cfg(not(test))]
+fn vault_key_path() -> Result<std::path::PathBuf, String> {
+    Ok(crate::default_data_dir()?.join(VAULT_KEY_FILE))
+}
+
+/// Đọc tệp khoá: `Ok(None)` chỉ khi tệp chưa tồn tại; mọi lỗi khác (quyền, IO) trả `Err`.
+fn read_key_file(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => Ok(Some(s.trim().to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("không đọc được {}: {e}", path.display())),
+    }
+}
+
+/// Mở tệp ghi mới (cắt ngắn), quyền `0600` trên Unix.
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Ghi khoá mới **nguyên tử** (ghi tệp tạm + `fsync` + đổi tên) để không bao giờ để lại `vault.key`
+/// dở dang. Tuyệt đối không ghi đè khoá đã có: tệp đích tồn tại thì trả `Err`.
+fn write_key_file_new(path: &Path, hex_fresh: &str) -> Result<(), String> {
+    use std::io::Write as _;
+
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("không tạo được {}: {e}", dir.display()))?;
+    }
+    if path.exists() {
+        return Err(format!(
+            "{} đã tồn tại — từ chối ghi đè khoá hiện hữu",
+            path.display()
+        ));
+    }
+    let tmp = path.with_extension("key.tmp");
+    let result = (|| -> std::io::Result<()> {
+        let mut f = create_private_file(&tmp)?;
+        f.write_all(hex_fresh.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("không ghi được {}: {e}", path.display()));
+    }
+    set_file_mode_0600(path);
+    Ok(())
+}
+
+/// Đọc hoặc khởi tạo `master_key` 256-bit trong `data/vault.key`, trả `Result` chi tiết khi lỗi.
 pub fn try_load_or_create_master_key() -> Result<[u8; 32], String> {
     #[cfg(test)]
     {
-        return Err("OS Keyring bị vô hiệu hoá trong #[cfg(test)]".to_string());
+        return Err("kho khoá bị vô hiệu hoá trong #[cfg(test)]".to_string());
     }
 
     #[cfg(not(test))]
@@ -179,15 +236,10 @@ pub fn try_load_or_create_master_key() -> Result<[u8; 32], String> {
                 return Ok(k);
             }
         }
-        let entry =
-            keyring::Entry::new(KEYRING_SERVICE, MASTER_KEY_USER).map_err(|e| e.to_string())?;
+        let path = vault_key_path()?;
         let key = load_or_create_master_key_with(
-            || match entry.get_password() {
-                Ok(hex) => Ok(Some(hex)),
-                Err(keyring::Error::NoEntry) => Ok(None),
-                Err(e) => Err(e.to_string()),
-            },
-            |hex_fresh| entry.set_password(hex_fresh).map_err(|e| e.to_string()),
+            || read_key_file(&path),
+            |hex_fresh| write_key_file_new(&path, hex_fresh),
         )?;
         if let Ok(mut g) = cache_lock().lock() {
             *g = Some(key);
@@ -197,8 +249,8 @@ pub fn try_load_or_create_master_key() -> Result<[u8; 32], String> {
     }
 }
 
-/// Đọc hoặc khởi tạo `master_key` 256-bit duy nhất trong OS Keyring (cache trong RAM suốt phiên chạy).
-/// Trong `#[cfg(test)]` không bao giờ chạm OS Keyring thật để tránh làm bẩn keyring máy dev.
+/// Đọc hoặc khởi tạo `master_key` 256-bit duy nhất trong `data/vault.key` (cache trong RAM suốt phiên chạy).
+/// Trong `#[cfg(test)]` không bao giờ chạm tệp khoá thật để tránh làm bẩn thư mục dữ liệu máy dev.
 pub fn load_or_create_master_key() -> Option<[u8; 32]> {
     #[cfg(test)]
     {
@@ -234,7 +286,7 @@ pub fn derive_db_key_hex(master: &[u8; 32], uid: &str) -> String {
     encode_hex(&sub)
 }
 
-/// Lấy khoá SQLCipher 64-hex hiện hành cho tài khoản `uid` từ OS Keyring (nếu khả dụng).
+/// Lấy khoá SQLCipher 64-hex hiện hành cho tài khoản `uid` từ `vault.key` (nếu khả dụng).
 pub fn current_db_key_hex(uid: &str) -> Option<String> {
     let uid = uid.trim();
     if uid.is_empty() {
@@ -300,7 +352,7 @@ pub fn decrypt_session_secrets(
                 aad: uid.trim().as_bytes(),
             },
         )
-        .map_err(|_| "không giải mã được phiên (khoá Keyring không khớp hoặc tệp bị sửa)".to_string())?;
+        .map_err(|_| "không giải mã được phiên (vault.key không khớp hoặc tệp bị sửa)".to_string())?;
     let parsed: SessionSecretsPayload =
         serde_json::from_slice(&plain).map_err(|e| format!("JSON phiên giải mã lỗi: {e}"))?;
     Ok((parsed.secret_key, parsed.cookies))
@@ -397,6 +449,7 @@ pub fn harden_data_dir(data_dir: &Path) {
         set_dir_mode_0700(&data_dir.join(sub));
     }
     for fname in [
+        VAULT_KEY_FILE,
         "session.json",
         "app.log",
         "app.log.old",
@@ -479,6 +532,68 @@ mod tests {
         let old_hash = format!("{:x}", md5::compute(format!("{old_salt}9876").as_bytes()));
         assert_eq!(verify_pin_hash(old_salt, &old_hash, "9876"), (true, true));
         assert_eq!(verify_pin_hash(old_salt, &old_hash, "0000"), (false, false));
+    }
+
+    fn unique_tmp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("peaza-vault-{tag}-{}-{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn key_file_roundtrip_creates_once_and_never_overwrites() {
+        let dir = unique_tmp_dir("rt");
+        let path = dir.join("nested").join(VAULT_KEY_FILE);
+
+        // Chưa có tệp -> Ok(None) -> tạo khoá mới 32B.
+        let created = load_or_create_master_key_with(
+            || read_key_file(&path),
+            |hex| write_key_file_new(&path, hex),
+        )
+        .expect("tạo khoá mới");
+        assert!(path.is_file());
+        assert!(!path.with_extension("key.tmp").exists(), "tệp tạm phải được dọn");
+
+        // Lần sau đọc lại đúng khoá cũ, không ghi lại.
+        let mut rewrote = false;
+        let loaded = load_or_create_master_key_with(
+            || read_key_file(&path),
+            |_| {
+                rewrote = true;
+                Ok(())
+            },
+        )
+        .expect("đọc lại khoá");
+        assert_eq!(loaded, created);
+        assert!(!rewrote);
+
+        // Ghi mới khi tệp đã có -> từ chối, nội dung giữ nguyên.
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(write_key_file_new(&path, &encode_hex(&[7u8; 32])).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_key_file_fails_closed_without_rewrite() {
+        let dir = unique_tmp_dir("bad");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(VAULT_KEY_FILE);
+        std::fs::write(&path, "khong-phai-hex").unwrap();
+        let mut rewrote = false;
+        let res = load_or_create_master_key_with(
+            || read_key_file(&path),
+            |_| {
+                rewrote = true;
+                Ok(())
+            },
+        );
+        assert!(res.is_err());
+        assert!(!rewrote);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "khong-phai-hex");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

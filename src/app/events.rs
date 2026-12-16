@@ -165,6 +165,7 @@ pub fn boot_session(store: Entity<AppStore>, cx: &mut App) {
         let st = spawn_bg(api::restore())
             .await
             .unwrap_or_else(|_| serde_json::json!({ "logged_in": false }));
+        system::ram_probe::log_now("boot:restore");
         let logged_in = st
             .get("logged_in")
             .and_then(|x| x.as_bool())
@@ -193,6 +194,7 @@ pub fn boot_session(store: Entity<AppStore>, cx: &mut App) {
             let maint_gen = api::current_session_gen();
             // Tầng 1 tức thì (< 10ms) từ SQLite cục bộ.
             chat_actions::hydrate_threads_local_instant_async(store.clone(), cx).await;
+            system::ram_probe::log_now("boot:hydrate-local");
             cx.update(|cx| {
                 if store.read(cx).logged_in {
                     load_emoji(store.clone(), cx);
@@ -204,8 +206,12 @@ pub fn boot_session(store: Entity<AppStore>, cx: &mut App) {
             spawn_bg(async move {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 if api::current_session_gen() == maint_gen {
-                    let _ = tokio::task::spawn_blocking(api::run_background_storage_maintenance)
-                        .await;
+                    let _ = tokio::task::spawn_blocking(|| {
+                        system::ram_probe::log_now("boot:maintenance-before");
+                        api::run_background_storage_maintenance();
+                        system::ram_probe::log_now("boot:maintenance-after");
+                    })
+                    .await;
                 }
             });
         } else {
@@ -773,8 +779,8 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
         "legacy-session-unencrypted" => store.update(cx, |s, cx| {
             let msg = i18n::t(
                 s.lang(),
-                "Thông tin đăng nhập trong session.json cũ vẫn chưa được mã hoá. Hãy kiểm tra OS Keyring và quyền ghi tệp rồi mở lại ứng dụng.",
-                "Sign-in data in the old session.json is still unencrypted. Check the OS keyring and file permissions, then restart the app.",
+                "Thông tin đăng nhập trong session.json cũ vẫn chưa được mã hoá. Hãy kiểm tra quyền ghi tệp vault.key trong thư mục data rồi mở lại ứng dụng.",
+                "Sign-in data in the old session.json is still unencrypted. Check write permission for vault.key in the data folder, then restart the app.",
             );
             s.keyring_warning = Some(msg.into());
             s.show_toast(msg, true, cx);
@@ -787,9 +793,9 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
                 .to_string();
             store.update(cx, |s, cx| {
                 let msg = if s.lang().is_en() {
-                    "OS Keyring unavailable — running in RAM-only mode (session & DB are not written unencrypted to disk). Enable OS Keyring to persist securely.".to_string()
+                    "Local key file (data/vault.key) unavailable — running in RAM-only mode (session & DB are not written unencrypted to disk). Make the data folder writable to persist securely.".to_string()
                 } else {
-                    "OS Keyring chưa sẵn sàng — phiên đang chạy an toàn ở chế độ chỉ lưu RAM (không ghi secret/CSDL dạng rõ xuống đĩa). Hãy bật OS Keyring để lưu đăng nhập an toàn.".to_string()
+                    "Không đọc/ghi được khoá cục bộ (data/vault.key) — phiên đang chạy an toàn ở chế độ chỉ lưu RAM (không ghi secret/CSDL dạng rõ xuống đĩa). Hãy cấp quyền ghi cho thư mục data để lưu đăng nhập an toàn.".to_string()
                 };
                 s.keyring_warning = Some(if reason.is_empty() {
                     msg.clone()

@@ -563,7 +563,7 @@ fn open_connection_at_with_timeout(
         }
     } else if existed_nonempty && !was_plaintext {
         return Err(
-            "CSDL đã được mã hoá SQLCipher nhưng OS Keyring chưa sẵn sàng — hãy bật gnome-keyring/KWallet rồi thử lại."
+            "CSDL đã được mã hoá SQLCipher nhưng chưa đọc được khoá cục bộ vault.key — hãy kiểm tra quyền ghi thư mục data rồi thử lại."
                 .to_string(),
         );
     }
@@ -590,7 +590,7 @@ fn open_connection_at_with_timeout(
                     ));
                     move_sqlite_bundle(path, &locked_bak);
                     eprintln!(
-                        "[db] không mở khoá được DB mã hoá cũ (SQLITE_NOTADB — có thể Keyring đã bị đặt lại); \
+                        "[db] không mở khoá được DB mã hoá cũ (SQLITE_NOTADB — có thể vault.key đã bị xoá hoặc thay); \
                          đã cất bản cũ sang {} và khởi tạo DB mới",
                         locked_bak.display()
                     );
@@ -2248,19 +2248,19 @@ impl Db {
     }
 
     /// Mở DB tách riêng cho tài khoản `uid` tại `<data_dir>/accounts/<uid>/zalo-lite.db`
-    /// (tự mã hoá SQLCipher AES-256 khi OS Keyring khả dụng).
+    /// (tự mã hoá SQLCipher AES-256 khi đọc được khoá cục bộ `vault.key`).
     pub fn open_for_account(data_dir: &Path, uid: &str) -> Result<Self, String> {
         let clean_uid = uid.trim();
         let path = prepare_account_db_path(data_dir, clean_uid)?;
         let db_key = crate::vault::current_db_key_hex(clean_uid);
         if db_key.is_none() && !crate::vault::allow_unencrypted_storage() {
-            // Không có OS Keyring và chưa cho phép lưu plaintext: nếu đã có DB mã hoá trên đĩa thì
+            // Không có khoá cục bộ và chưa cho phép lưu plaintext: nếu đã có DB mã hoá trên đĩa thì
             // báo lỗi rõ ràng; nếu chưa có DB thì giữ toàn bộ phiên trong RAM (`open_in_memory`).
             let existed_nonempty =
                 std::fs::metadata(&path).map(|m| m.len() >= 16).unwrap_or(false);
             if existed_nonempty && !is_plaintext_sqlite_file(&path) {
                 return Err(
-                    "CSDL đã được mã hoá SQLCipher nhưng OS Keyring chưa sẵn sàng — hãy bật OS Keyring rồi thử lại."
+                    "CSDL đã được mã hoá SQLCipher nhưng chưa đọc được khoá cục bộ vault.key — hãy kiểm tra quyền ghi thư mục data rồi thử lại."
                         .to_string(),
                 );
             }
@@ -2422,7 +2422,7 @@ impl Db {
             if existed_nonempty && !is_plaintext_sqlite_file(&path) {
                 let _ = init_schema(&guard);
                 return Err(
-                    "CSDL đã được mã hoá SQLCipher nhưng OS Keyring chưa sẵn sàng — hãy bật OS Keyring rồi thử lại."
+                    "CSDL đã được mã hoá SQLCipher nhưng chưa đọc được khoá cục bộ vault.key — hãy kiểm tra quyền ghi thư mục data rồi thử lại."
                         .to_string(),
                 );
             }
@@ -2751,6 +2751,17 @@ impl Db {
         {
             self.fts_backfilling.store(false, Ordering::SeqCst);
         }
+    }
+
+    /// `(số ID đã xoá, số ID thùng rác/ẩn)` đang giữ trong RAM — chỉ phục vụ bộ đo RAM (`ram_probe`).
+    pub fn memory_census(&self) -> (usize, usize) {
+        let deleted = self.deleted_ids.lock().map(|g| g.len()).unwrap_or(0);
+        let trashed = self
+            .trashed_or_hidden_ids
+            .lock()
+            .map(|g| g.len())
+            .unwrap_or(0);
+        (deleted, trashed)
     }
 
     /// Giải phóng bộ nhớ cache/tạm SQLite trên các kết nối đang rảnh (dùng `try_lock`, 0ms chờ khoá),

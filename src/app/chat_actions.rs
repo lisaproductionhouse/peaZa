@@ -797,7 +797,18 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
     if !started {
         return;
     }
+    // Đo RAM: mẫu trước/sau lần tải danh sách hội thoại đầu tiên (3 lần) để tách riêng phần dữ liệu
+    // JSON lớn (bạn bè, nhóm) khỏi phần còn lại của heap.
+    static THREADS_FETCH_PROBES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let probe_fetch =
+        THREADS_FETCH_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3;
+    if probe_fetch {
+        crate::system::ram_probe::log_now("threads:fetch-before");
+    }
     let res = spawn_bg(api::threads()).await;
+    if probe_fetch {
+        crate::system::ram_probe::log_now("threads:fetch-after");
+    }
     match res {
         Ok(Ok(mut list)) => {
             let outcome = cx.update(|cx| {

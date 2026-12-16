@@ -757,6 +757,40 @@ pub fn default_data_dir() -> Result<PathBuf, String> {
     DATA_DIR.get_or_init(resolve_data_dir).clone()
 }
 
+impl AppCore {
+    /// Thống kê gần đúng các cache JSON/tập hợp lớn đang giữ trong RAM — chỉ dùng cho bộ đo RAM
+    /// (`ram_probe`). Kích thước tính bằng độ dài JSON tuần tự hoá; heap thực của cây `Value` thường
+    /// gấp vài lần con số này.
+    pub fn memory_census(&self) -> String {
+        fn json_len(v: &Value) -> usize {
+            serde_json::to_vec(v).map(|b| b.len()).unwrap_or(0)
+        }
+        fn mb(n: usize) -> f64 {
+            n as f64 / (1024.0 * 1024.0)
+        }
+        let (friends_n, friends_json) = match self.friends_raw_cache.lock() {
+            Ok(g) => match g.as_ref() {
+                Some((_, list)) => (list.len(), list.iter().map(json_len).sum::<usize>()),
+                None => (0, 0),
+            },
+            Err(_) => (0, 0),
+        };
+        let onlines_json = match self.onlines_cache.lock() {
+            Ok(g) => g.as_ref().map(|(_, v)| json_len(v)).unwrap_or(0),
+            Err(_) => 0,
+        };
+        let smap_json = self.service_map.lock().map(|g| json_len(&g)).unwrap_or(0);
+        let (deleted, trashed) = self.db.memory_census();
+        format!(
+            "friends_raw={friends_n}/{:.1}MBjson onlines={:.1}MBjson service_map={:.2}MBjson \
+             db_deleted_ids={deleted} db_trashed_ids={trashed}",
+            mb(friends_json),
+            mb(onlines_json),
+            mb(smap_json),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

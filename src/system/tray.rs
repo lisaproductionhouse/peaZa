@@ -407,6 +407,11 @@ mod platform {
         }
     }
 
+    /// Linux dùng DBus (`notify-rust`) cho thông báo; không có bong bóng khay.
+    pub fn show_balloon(_title: &str, _body: &str, _thread_id: Option<String>) -> bool {
+        false
+    }
+
     pub fn install(event_tx: EventTx) {
         let _ = EVENT_TX.set(event_tx.clone());
         let Some((base_rgba, size)) = base_icon_rgba(TRAY_ICON_SIZE) else {
@@ -454,6 +459,8 @@ mod platform {
 #[cfg(target_os = "windows")]
 mod platform {
     use std::ptr;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
 
     use serde_json::json;
     use tracing::warn;
@@ -479,7 +486,8 @@ mod platform {
     use super::{
         BADGE_DIRTY, EVENT_TX, MENU_DIRTY, ORDERING, TRAY_ALIVE, TRAY_ICON_SIZE, badge_label,
         bake_badge, base_icon_rgba, menu_event_is_echo, note_installed,
-        rgba_to_premultiplied_bgra, unread_total, window_title,
+        request_open_thread, request_show_main, rgba_to_premultiplied_bgra, unread_total,
+        window_title,
     };
     use crate::i18n::{Lang, t};
     use crate::system::{EventTx, window_state};
@@ -490,6 +498,13 @@ mod platform {
     const CMD_SHOW_MAIN: usize = 1001;
     const CMD_SETTINGS: usize = 1002;
     const CMD_QUIT: usize = 1003;
+    /// Thông điệp nội bộ: yêu cầu luồng khay hiện bong bóng đang chờ (`PENDING_BALLOON`).
+    const WM_BALLOON: u32 = WM_USER + 2;
+    /// `NIN_BALLOONUSERCLICK`: người dùng bấm vào bong bóng thông báo.
+    const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
+    const NIF_INFO: u32 = 0x0000_0010;
+    const NIIF_INFO: u32 = 0x0000_0001;
+    const NIIF_NOSOUND: u32 = 0x0000_0010;
 
     fn wide_nul(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -509,6 +524,75 @@ mod platform {
         if let Some(tx) = EVENT_TX.get() {
             let _ = tx.send(("system-event".to_string(), payload));
         }
+    }
+
+    /// Bong bóng đang chờ hiển thị (đặt bởi `show_balloon`, lấy ra trong `wnd_proc`).
+    struct Balloon {
+        title: String,
+        body: String,
+        thread_id: Option<String>,
+    }
+
+    static PENDING_BALLOON: Mutex<Option<Balloon>> = Mutex::new(None);
+    /// Hội thoại sẽ mở khi người dùng bấm vào bong bóng đang hiển thị.
+    static ACTIVE_BALLOON_THREAD: Mutex<Option<String>> = Mutex::new(None);
+    /// Handle (dạng số) của cửa sổ ẩn Win32 tray; 0 = chưa có / đã đóng.
+    static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
+
+    /// Ghi chuỗi UTF-16 kết thúc NUL vào bộ đệm cố định: cắt gọn và không để lại nửa cặp surrogate.
+    fn write_wide(dst: &mut [u16], text: &str) {
+        dst.fill(0);
+        let cap = dst.len().saturating_sub(1);
+        let mut n = 0usize;
+        for u in text.encode_utf16().take(cap) {
+            dst[n] = u;
+            n += 1;
+        }
+        if n > 0 && (0xD800..0xDC00).contains(&dst[n - 1]) {
+            dst[n - 1] = 0;
+        }
+    }
+
+    /// Hiện bong bóng thông báo trên biểu tượng khay (Win32 thuần, không cần Registry/AUMID).
+    /// Gọi được từ mọi luồng: nội dung gửi cho luồng sở hữu cửa sổ khay qua `PostMessageW`, nên
+    /// `Shell_NotifyIconW` luôn chạy đúng luồng. Trả `false` nếu khay chưa sẵn sàng.
+    pub fn show_balloon(title: &str, body: &str, thread_id: Option<String>) -> bool {
+        let hwnd = TRAY_HWND.load(ORDERING);
+        if hwnd == 0 || !TRAY_ALIVE.load(ORDERING) {
+            return false;
+        }
+        match PENDING_BALLOON.lock() {
+            Ok(mut g) => {
+                *g = Some(Balloon {
+                    title: title.to_string(),
+                    body: body.to_string(),
+                    thread_id,
+                });
+            }
+            Err(_) => return false,
+        }
+        // SAFETY: `hwnd` là cửa sổ ẩn của khay (chỉ được đặt sau khi tạo thành công và xoá trước khi
+        // vòng lặp thoát); `PostMessageW` an toàn khi gọi từ mọi luồng.
+        unsafe { PostMessageW(hwnd as HWND, WM_BALLOON, 0, 0) != 0 }
+    }
+
+    unsafe fn show_pending_balloon(hwnd: HWND) {
+        let Some(b) = PENDING_BALLOON.lock().ok().and_then(|mut g| g.take()) else {
+            return;
+        };
+        if let Ok(mut a) = ACTIVE_BALLOON_THREAD.lock() {
+            *a = b.thread_id;
+        }
+        let mut nid: NOTIFYICONDATAW = core::mem::zeroed();
+        nid.cbSize = core::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_UID;
+        nid.uFlags = NIF_INFO;
+        write_wide(&mut nid.szInfoTitle, &b.title);
+        write_wide(&mut nid.szInfo, &b.body);
+        // NIIF_NOSOUND: ứng dụng tự phát âm báo riêng (sound.rs), tránh tiếng của hệ thống chồng lên.
+        nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 
     unsafe fn create_hicon_32(base_rgba: &[u8], unread: i64) -> HICON {
@@ -633,7 +717,21 @@ mod platform {
                     emit_action(json!({ "action": "show-main" }));
                 } else if ev == WM_RBUTTONUP {
                     show_context_menu(hwnd);
+                } else if ev == NIN_BALLOONUSERCLICK {
+                    // Bấm vào bong bóng: mở đúng hội thoại (hoặc chỉ nổi cửa sổ chính nếu không có).
+                    let thread = ACTIVE_BALLOON_THREAD
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.take());
+                    match thread {
+                        Some(t) => request_open_thread(t),
+                        None => request_show_main(),
+                    }
                 }
+                0
+            }
+            WM_BALLOON => {
+                show_pending_balloon(hwnd);
                 0
             }
             WM_DESTROY => {
@@ -680,6 +778,7 @@ mod platform {
                     warn!("[shell] không tạo được cửa sổ ẩn Win32 tray");
                     return;
                 }
+                TRAY_HWND.store(hwnd as usize, ORDERING);
 
                 let mut current_unread = unread_total();
                 let mut current_icon = create_hicon_32(&base_rgba, current_unread);
@@ -735,6 +834,7 @@ mod platform {
                     DispatchMessageW(&msg);
                 }
 
+                TRAY_HWND.store(0, ORDERING);
                 TRAY_ALIVE.store(false, ORDERING);
                 Shell_NotifyIconW(NIM_DELETE, &nid);
                 if !current_icon.is_null() {
@@ -752,9 +852,14 @@ mod platform {
     pub fn install(event_tx: EventTx) {
         let _ = EVENT_TX.set(event_tx);
     }
+
+    /// Nền tảng này không có bong bóng khay.
+    pub fn show_balloon(_title: &str, _body: &str, _thread_id: Option<String>) -> bool {
+        false
+    }
 }
 
-pub use platform::install;
+pub use platform::{install, show_balloon};
 
 #[cfg(test)]
 mod tests {

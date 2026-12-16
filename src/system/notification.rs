@@ -1,4 +1,5 @@
-//! Desktop notification qua DBus (`org.freedesktop.Notifications`).
+//! Desktop notification: Linux qua DBus (`org.freedesktop.Notifications`); Windows qua bong bóng của
+//! khay hệ thống (`Shell_NotifyIconW`, không cần Registry/AUMID nên giữ được chế độ Portable).
 //!
 //! notify-rust dùng zbus thuần Rust — **không cần libnotify/notify-send** lúc
 //! chạy; desktop không có notification server thì `show()` trả Err và bị
@@ -400,7 +401,7 @@ pub fn notify_incoming(msg: IncomingMessage) {
 }
 
 /// Phát một notification hệ thống + nối callback click → `system-event`.
-/// Linux dùng DBus (`zbus` thuần Rust); Windows/macOS dùng API native của `notify-rust`.
+/// Linux dùng DBus (`zbus` thuần Rust); Windows dùng bong bóng khay hệ thống; macOS dùng `notify-rust`.
 #[cfg(target_os = "linux")]
 fn show(req: &NotificationRequest) {
     use tracing::debug;
@@ -436,106 +437,35 @@ fn show(req: &NotificationRequest) {
     }
 }
 
-/// AppUserModelID cố định của Zalux trên Windows (dùng chung cho HKCU registry,
-/// shortcut Start Menu Inno Setup và Windows Toast notifications).
+/// AppUserModelID của Zalux trên Windows. Chỉ đặt cho **tiến trình** (không ghi Registry) để nút
+/// taskbar nhóm ổn định; thông báo dùng bong bóng khay hệ thống nên không cần đăng ký AUMID.
 #[cfg(target_os = "windows")]
 pub const WINDOWS_AUMID: &str = "me.zalux.desktop";
 
-/// Đăng ký AppUserModelID trong HKCU (`Software\Classes\AppUserModelId\me.zalux.desktop`)
-/// với `DisplayName = "Zalux"` + `IconUri` trỏ tới `peaZa.png` và gọi
-/// `SetCurrentProcessExplicitAppUserModelID`. Không cần quyền quản trị, hoạt động cho cả
-/// bản cài đặt Setup lẫn bản Portable `.zip`.
+/// Đặt AppUserModelID cho tiến trình hiện tại (`SetCurrentProcessExplicitAppUserModelID`).
+/// Không động tới Registry và không tạo tệp nào — phù hợp bản Portable.
 #[cfg(target_os = "windows")]
-pub fn ensure_windows_aumid_registered() {
-    use std::ptr;
-    use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegSetValueExW,
-    };
+pub fn set_windows_process_aumid() {
     use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 
-    fn to_wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    let data_dir = super::window_state::shell_data_dir();
-    let _ = std::fs::create_dir_all(&data_dir);
-    let icon_path = data_dir.join("peaZa.png");
-    if !icon_path.is_file() {
-        let _ = std::fs::write(&icon_path, include_bytes!("../../assets/peaZa.png"));
-    }
-
-    let subkey = to_wide(&format!(
-        "Software\\Classes\\AppUserModelId\\{WINDOWS_AUMID}"
-    ));
-    let mut hkey: HKEY = ptr::null_mut();
-    let rc = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            ptr::null(),
-            0,
-            KEY_WRITE,
-            ptr::null(),
-            &mut hkey,
-            ptr::null_mut(),
-        )
-    };
-    if rc == 0 && !hkey.is_null() {
-        let set_sz = |name: &str, val: &str| {
-            let wn = to_wide(name);
-            let wv = to_wide(val);
-            unsafe {
-                let _ = RegSetValueExW(
-                    hkey,
-                    wn.as_ptr(),
-                    0,
-                    REG_SZ,
-                    wv.as_ptr() as *const u8,
-                    (wv.len() * std::mem::size_of::<u16>()) as u32,
-                );
-            }
-        };
-        set_sz("DisplayName", "Zalux");
-        if let Some(icon_str) = icon_path.to_str() {
-            set_sz("IconUri", icon_str);
-        }
-        unsafe {
-            let _ = RegCloseKey(hkey);
-        }
-    }
-
-    let aumid_w = to_wide(WINDOWS_AUMID);
+    let aumid_w: Vec<u16> = WINDOWS_AUMID
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: chuỗi UTF-16 kết thúc bằng NUL, sống đến hết lời gọi.
     unsafe {
         let _ = SetCurrentProcessExplicitAppUserModelID(aumid_w.as_ptr());
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn ensure_windows_aumid_registered() {}
+pub fn set_windows_process_aumid() {}
 
+/// Windows: bong bóng của khay hệ thống (Win32 thuần). Bấm vào bong bóng → mở đúng hội thoại.
 #[cfg(target_os = "windows")]
 fn show(req: &NotificationRequest) {
-    use notify_rust::{Notification, NotificationResponse};
-    use tracing::debug;
-
-    let mut n = Notification::new();
-    n.app_id(WINDOWS_AUMID)
-        .appname("Zalux")
-        .summary(&req.title)
-        .body(&req.body);
-
-    let thread_id = req.thread_id.clone();
-    match n.show() {
-        Ok(handle) => {
-            let _ = handle.wait_for_response(move |resp: &NotificationResponse| match resp {
-                NotificationResponse::Default | NotificationResponse::Action(_) => {
-                    super::tray::request_open_thread(thread_id.clone());
-                }
-                _ => {}
-            });
-        }
-        Err(e) => debug!("[shell] Windows toast lỗi ({e:?}) — bỏ qua"),
+    if !super::tray::show_balloon(&req.title, &req.body, Some(req.thread_id.clone())) {
+        tracing::debug!("[shell] khay hệ thống chưa sẵn sàng — bỏ qua thông báo");
     }
 }
 
@@ -648,29 +578,20 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
                 "Mở cửa sổ cuộc gọi nổi để nghe máy hoặc từ chối.",
                 "Open the floating call window to answer or decline.",
             );
-            let mut n = notify_rust::Notification::new();
-            #[cfg(target_os = "windows")]
-            n.app_id(WINDOWS_AUMID);
-            n.appname("Zalux")
-                .summary(&title)
-                .body(body);
             #[cfg(target_os = "windows")]
             {
-                if let Ok(handle) = n.show() {
-                    let _ = handle.wait_for_response(|resp: &notify_rust::NotificationResponse| {
-                        if matches!(
-                            resp,
-                            notify_rust::NotificationResponse::Default
-                                | notify_rust::NotificationResponse::Action(_)
-                        ) {
-                            super::tray::request_show_main();
-                        }
-                    });
+                // Bong bóng khay; bấm vào chỉ nổi cửa sổ chính (không gắn hội thoại cụ thể).
+                if !super::tray::show_balloon(&title, body, None) {
+                    tracing::debug!("[shell] khay hệ thống chưa sẵn sàng — bỏ qua thông báo cuộc gọi");
                 }
             }
             #[cfg(not(target_os = "windows"))]
             {
-                let _ = n.show();
+                let _ = notify_rust::Notification::new()
+                    .appname("Zalux")
+                    .summary(&title)
+                    .body(body)
+                    .show();
             }
         });
     }

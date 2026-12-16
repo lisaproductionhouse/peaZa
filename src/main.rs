@@ -1,4 +1,4 @@
-//! peaZa Rush — Native 120Hz GPU-accelerated Zalo desktop client (GPUI + zalo-core/zalo-app).
+//! Zalux Rush — Native 120Hz GPU-accelerated Zalo desktop client (GPUI + zalo-core/zalo-app).
 #![cfg_attr(
     all(target_os = "windows", not(debug_assertions)),
     windows_subsystem = "windows"
@@ -734,6 +734,7 @@ fn main() {
                                     tracing::debug!("[ram] trim_working_set={trimmed}");
                                     system::ram_probe::log_now("tray-trim:after");
                                     system::ram_probe::log_map("tray-trim:after");
+                                    system::ram_probe::log_census("tray-trim:after");
                                 })
                                 .await;
                             })

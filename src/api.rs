@@ -2658,6 +2658,11 @@ pub fn shrink_db_memory() {
     core().db.shrink_memory();
 }
 
+/// Thống kê các cache JSON/tập hợp lớn của `AppCore` (chỉ dùng cho bộ đo RAM `ram_probe`).
+pub fn memory_census() -> String {
+    core().memory_census()
+}
+
 pub fn clear_all_caches() {
     if let Ok(mut map) = thread_msg_cache().lock() {
         map.clear();

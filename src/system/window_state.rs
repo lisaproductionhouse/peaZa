@@ -138,7 +138,7 @@ pub struct ShellSettings {
     pub quick_react_bar: Vec<String>,
     /// Thư mục tải xuống mặc định do người dùng chọn (rỗng = `data/downloads` cạnh file thực thi).
     pub download_dir: String,
-    /// Cho phép lưu phiên/CSDL dạng không mã hoá khi OS Keyring không khả dụng (mặc định `false`:
+    /// Cho phép lưu phiên/CSDL dạng không mã hoá khi không đọc/ghi được `vault.key` (mặc định `false`:
     /// chỉ giữ phiên trong RAM và cảnh báo rõ cho người dùng).
     pub allow_unencrypted_storage: bool,
     /// Bật hiển thị trạng thái "Đã xem" trên tài khoản để đồng bộ trạng thái đã xem với đối phương (mặc định `true`).
