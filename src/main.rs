@@ -60,6 +60,21 @@ fn detect_display_hz(cx: &App) -> u32 {
         .unwrap_or(120)
 }
 
+/// Biểu tượng cửa sổ chỉ cần tối đa 256×256: thu nhỏ ngay khi nạp để không giữ suốt đời tiến trình
+/// cả ảnh gốc `assets/peaZa.png` (có thể rất lớn; mỗi 1 megapixel RGBA = 4 MB RAM thường trực).
+fn shrink_app_icon(rgba: image::RgbaImage) -> image::RgbaImage {
+    const MAX_ICON_SIDE: u32 = 256;
+    let (w, h) = rgba.dimensions();
+    let side = w.max(h);
+    if w == 0 || h == 0 || side <= MAX_ICON_SIDE {
+        return rgba;
+    }
+    let scale = MAX_ICON_SIDE as f32 / side as f32;
+    let nw = ((w as f32 * scale).round() as u32).max(1);
+    let nh = ((h as f32 * scale).round() as u32).max(1);
+    image::imageops::resize(&rgba, nw, nh, image::imageops::FilterType::CatmullRom)
+}
+
 fn open_main_window(
     store: Entity<app::AppStore>,
     boot_win: &system::StartupWindowPlan,
@@ -404,15 +419,21 @@ fn main() {
     // Khởi tạo Tokio runtime nền & giữ EnterGuard sống xuyên suốt event loop GPUI
     // để bất kỳ mã async/Tokio nào chạm luồng chính cũng không bao giờ panic.
     let _tokio_guard = app::tokio_rt().enter();
+    system::ram_probe::log_now("startup:tokio");
     // Tránh thư viện notification hỏi macOS tìm ứng dụng không tồn tại "use_default".
     #[cfg(target_os = "macos")]
     let _ = notify_rust::set_application("io.zalux.ZaluxR");
-    system::SystemManager::install(api::events_tx());
+    let events_tx = api::events_tx();
+    system::ram_probe::log_now("startup:core-init");
+    system::SystemManager::install(events_tx);
+    system::ram_probe::log_now("startup:system-installed");
 
     let boot_win = system::startup_window_plan();
+    // `into_rgba8` (không sao chép khi ảnh đã là RGBA8) + thu nhỏ ≤ 256px: không giữ ảnh gốc lớn.
     let app_icon = image::load_from_memory(include_bytes!("../assets/peaZa.png"))
         .ok()
-        .map(|im| Arc::new(im.to_rgba8()));
+        .map(|im| Arc::new(shrink_app_icon(im.into_rgba8())));
+    system::ram_probe::log_now("startup:icon-decoded");
 
     // `QuitMode::Explicit`: bắt buộc trên Linux để GPUI KHÔNG tự gọi `cx.quit()` khi bấm X đóng
     // cửa sổ cuối cùng — Zalux mặc định thu gọn xuống khay hệ thống và chỉ thoát hẳn từ menu tray.

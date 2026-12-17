@@ -7,6 +7,10 @@
 //! - bộ nhớ SQLite đang giữ (`sqlite3_memory_used`);
 //! - số byte heap Rust đang sống (`rust_heap=`) — chỉ khi build với `--features ram-probe`.
 //!
+//! Với `--features ram-probe`, mọi cấp phát đơn lẻ ≥ 4 MiB còn được ghi thành một dòng `[ram-bigalloc]`
+//! (kích thước, tên luồng, backtrace rút gọn — có tên hàm nếu `peaZa.pdb` nằm cạnh file `.exe`), tối đa
+//! 120 dòng/lần chạy: dùng để biết CHÍNH XÁC đoạn mã nào tạo các khối lớn và các đỉnh RAM tạm thời.
+//!
 //! Thêm dòng `[ram-map]` (Windows x64) — bản đồ vùng nhớ kiểu VMMap: tổng commit theo loại
 //! (private/mapped/image) và 10 khối private commit lớn nhất (`*rust-heap` = khối chứa heap Rust).
 //! Ghi ở mẫu đầu, mỗi 10 mẫu định kỳ và sau `tray-trim:after`.
@@ -496,6 +500,59 @@ static PEAK_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 #[cfg(feature = "ram-probe")]
 pub struct CountingAlloc;
 
+/// Ngưỡng một lần cấp phát bị coi là "lớn" và được ghi log kèm backtrace.
+#[cfg(feature = "ram-probe")]
+const BIG_ALLOC_BYTES: usize = 4 * 1024 * 1024;
+/// Số dòng `[ram-bigalloc]` tối đa mỗi lần chạy.
+#[cfg(feature = "ram-probe")]
+const BIG_ALLOC_MAX_REPORTS: u32 = 120;
+#[cfg(feature = "ram-probe")]
+static BIG_ALLOC_REPORTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(feature = "ram-probe")]
+thread_local! {
+    /// Chặn đệ quy: ghi log/backtrace cũng cấp phát bộ nhớ và sẽ quay lại `GlobalAlloc`.
+    static IN_BIG_REPORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Ghi một cấp phát lớn (kèm tên luồng + backtrace rút gọn). Chạy sau khi cấp phát đã xong, ngoài mọi
+/// vùng găng của allocator; có cờ chống đệ quy theo luồng và giới hạn số dòng.
+#[cfg(feature = "ram-probe")]
+#[cold]
+#[inline(never)]
+fn report_big_alloc(kind: &str, size: usize) {
+    if BIG_ALLOC_REPORTS.load(Ordering::Relaxed) >= BIG_ALLOC_MAX_REPORTS {
+        return;
+    }
+    // `try_with`: TLS có thể đã bị huỷ ở cuối đời luồng.
+    let entered = IN_BIG_REPORT
+        .try_with(|flag| {
+            if flag.get() {
+                false
+            } else {
+                flag.set(true);
+                true
+            }
+        })
+        .unwrap_or(false);
+    if !entered {
+        return;
+    }
+    BIG_ALLOC_REPORTS.fetch_add(1, Ordering::Relaxed);
+    let thread = std::thread::current();
+    let name = thread.name().unwrap_or("<unnamed>").to_string();
+    let bt: String = std::backtrace::Backtrace::force_capture()
+        .to_string()
+        .chars()
+        .take(2000)
+        .collect();
+    tracing::info!(
+        "[ram-bigalloc] kind={kind} size={}MB thread={name}\n{bt}",
+        mb(size as u64)
+    );
+    let _ = IN_BIG_REPORT.try_with(|flag| flag.set(false));
+}
+
 #[cfg(feature = "ram-probe")]
 #[inline]
 fn note_grow(by: usize) {
@@ -509,6 +566,9 @@ unsafe impl GlobalAlloc for CountingAlloc {
         let p = mimalloc::MiMalloc.alloc(layout);
         if !p.is_null() {
             note_grow(layout.size());
+            if layout.size() >= BIG_ALLOC_BYTES {
+                report_big_alloc("alloc", layout.size());
+            }
         }
         p
     }
@@ -517,6 +577,9 @@ unsafe impl GlobalAlloc for CountingAlloc {
         let p = mimalloc::MiMalloc.alloc_zeroed(layout);
         if !p.is_null() {
             note_grow(layout.size());
+            if layout.size() >= BIG_ALLOC_BYTES {
+                report_big_alloc("alloc_zeroed", layout.size());
+            }
         }
         p
     }
@@ -531,6 +594,9 @@ unsafe impl GlobalAlloc for CountingAlloc {
         if !p.is_null() {
             if new_size >= layout.size() {
                 note_grow(new_size - layout.size());
+                if new_size >= BIG_ALLOC_BYTES && layout.size() < BIG_ALLOC_BYTES {
+                    report_big_alloc("realloc", new_size);
+                }
             } else {
                 LIVE_BYTES.fetch_sub(layout.size() - new_size, Ordering::Relaxed);
             }

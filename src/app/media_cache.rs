@@ -746,7 +746,10 @@ pub fn decode_sprite_sticker(
 /// Logo Zalux nhúng sẵn dạng `Arc<RenderImage>`.
 pub fn zalux_logo() -> Option<Arc<RenderImage>> {
     LOGO_IMG
-        .get_or_init(|| decode_bytes_to_render_image(include_bytes!("../../assets/peaZa.png"), 0))
+        .get_or_init(|| {
+            // ≤ 512px là đủ cho mọi chỗ hiển thị logo; không giữ ảnh gốc (có thể rất lớn) suốt đời tiến trình.
+            decode_bytes_to_render_image_sized(include_bytes!("../../assets/peaZa.png"), 512, 0)
+        })
         .clone()
 }
 
@@ -951,11 +954,10 @@ fn request_image_inner(
             return;
         }
         let decoded = match bytes {
-            Some(b) => tokio::task::spawn_blocking(move || {
+            Some(b) => run_decode(pool == Pool::LightboxHd, move || {
                 decode_bytes_to_render_image_sized_inner(&b, width, rotate_deg, square_crop)
             })
             .await
-            .ok()
             .flatten(),
             None => None,
         };
@@ -1459,6 +1461,26 @@ pub fn request_sticker(
         }
     });
     None
+}
+
+/// Chạy một lượt giải mã ảnh trên luồng blocking nhưng giới hạn số lượt song song. Mỗi lượt có thể giữ
+/// hàng chục MB tạm thời (ảnh gốc RGB + bản thu nhỏ); để mặc tới 12 luồng blocking giải mã cùng lúc
+/// từng tạo đỉnh commit ~775 MB. Ảnh HD của Lightbox có hàng đợi riêng (1 lượt) để không bị tắc sau
+/// cả loạt ảnh bong bóng chat. Hàng đợi công bằng (FIFO).
+async fn run_decode<T, F>(hd: bool, f: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    static NORMAL: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    static HD: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let sem = if hd {
+        HD.get_or_init(|| tokio::sync::Semaphore::new(1))
+    } else {
+        NORMAL.get_or_init(|| tokio::sync::Semaphore::new(2))
+    };
+    let _permit = sem.acquire().await.ok()?;
+    tokio::task::spawn_blocking(f).await.ok()
 }
 
 async fn fetch_raw_bytes(src: &str, width: u32) -> Option<Vec<u8>> {
