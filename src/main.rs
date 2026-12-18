@@ -4,9 +4,15 @@
     windows_subsystem = "windows"
 )]
 
-#[cfg(not(feature = "ram-probe"))]
+#[cfg(all(not(feature = "ram-probe"), not(feature = "system-alloc")))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+// Thử nghiệm A/B (`--features system-alloc`): dùng bộ cấp phát hệ thống (Windows Heap) thay `mimalloc`
+// để so sánh RAM `private`/`ws` giữa hai bộ cấp phát. Mặc định TẮT.
+#[cfg(all(not(feature = "ram-probe"), feature = "system-alloc"))]
+#[global_allocator]
+static GLOBAL: std::alloc::System = std::alloc::System;
 
 // Bản đo RAM (`--features ram-probe`): cùng `mimalloc` nhưng có đếm byte heap Rust đang sống.
 #[cfg(feature = "ram-probe")]
@@ -58,21 +64,6 @@ fn detect_display_hz(cx: &App) -> u32 {
             }
         })
         .unwrap_or(120)
-}
-
-/// Biểu tượng cửa sổ chỉ cần tối đa 256×256: thu nhỏ ngay khi nạp để không giữ suốt đời tiến trình
-/// cả ảnh gốc `assets/peaZa.png` (có thể rất lớn; mỗi 1 megapixel RGBA = 4 MB RAM thường trực).
-fn shrink_app_icon(rgba: image::RgbaImage) -> image::RgbaImage {
-    const MAX_ICON_SIDE: u32 = 256;
-    let (w, h) = rgba.dimensions();
-    let side = w.max(h);
-    if w == 0 || h == 0 || side <= MAX_ICON_SIDE {
-        return rgba;
-    }
-    let scale = MAX_ICON_SIDE as f32 / side as f32;
-    let nw = ((w as f32 * scale).round() as u32).max(1);
-    let nh = ((h as f32 * scale).round() as u32).max(1);
-    image::imageops::resize(&rgba, nw, nh, image::imageops::FilterType::CatmullRom)
 }
 
 fn open_main_window(
@@ -415,6 +406,8 @@ fn main() {
 
     // Bước 0 — đo RAM: ghi định kỳ Working Set / Private / cache ảnh / SQLite vào `data/app.log`.
     system::ram_probe::start();
+    // Cho tầng `zalo-app` báo các mốc đo (vd. từng giai đoạn của `threads()`) vào cùng bộ đo.
+    zalo_app::memmark::set_hook(system::ram_probe::log_now);
 
     // Khởi tạo Tokio runtime nền & giữ EnterGuard sống xuyên suốt event loop GPUI
     // để bất kỳ mã async/Tokio nào chạm luồng chính cũng không bao giờ panic.
@@ -429,10 +422,8 @@ fn main() {
     system::ram_probe::log_now("startup:system-installed");
 
     let boot_win = system::startup_window_plan();
-    // `into_rgba8` (không sao chép khi ảnh đã là RGBA8) + thu nhỏ ≤ 256px: không giữ ảnh gốc lớn.
-    let app_icon = image::load_from_memory(include_bytes!("../assets/peaZa.png"))
-        .ok()
-        .map(|im| Arc::new(shrink_app_icon(im.into_rgba8())));
+    // Biểu tượng ≤ 256px giải mã một lần, dùng chung với khay hệ thống (không giữ ảnh gốc lớn).
+    let app_icon = system::app_icon_256().map(|i| Arc::new(i.clone()));
     system::ram_probe::log_now("startup:icon-decoded");
 
     // `QuitMode::Explicit`: bắt buộc trên Linux để GPUI KHÔNG tự gọi `cx.quit()` khi bấm X đóng

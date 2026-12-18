@@ -323,6 +323,7 @@ pub fn flush_dropped_images_in_window(window: &mut gpui::Window, cx: &mut gpui::
 }
 
 fn collect_ui_thread_soft() {
+    #[cfg(not(feature = "system-alloc"))]
     unsafe {
         extern "C" {
             fn mi_collect(force: bool);
@@ -346,12 +347,15 @@ fn schedule_background_purge() {
 
 /// Yêu cầu bộ cấp phát `mimalloc` (Rust) & `glibc` (SQLite/Mesa) trả ngay các trang RAM rảnh về OS.
 pub fn purge_allocator_memory() {
+    #[cfg(not(feature = "system-alloc"))]
     unsafe {
         extern "C" {
             fn mi_collect(force: bool);
         }
         mi_collect(true);
     }
+    // Heap C của tiến trình (SQLCipher/OpenSSL/zstd…): gom các khối trống để trả trang về hệ điều hành.
+    crate::system::memory::compact_process_heap();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         extern "C" {
@@ -748,7 +752,7 @@ pub fn zalux_logo() -> Option<Arc<RenderImage>> {
     LOGO_IMG
         .get_or_init(|| {
             // ≤ 512px là đủ cho mọi chỗ hiển thị logo; không giữ ảnh gốc (có thể rất lớn) suốt đời tiến trình.
-            decode_bytes_to_render_image_sized(include_bytes!("../../assets/peaZa.png"), 512, 0)
+            decode_bytes_to_render_image_sized(include_bytes!("../../assets/zalux.png"), 512, 0)
         })
         .clone()
 }

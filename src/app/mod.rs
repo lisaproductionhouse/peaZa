@@ -32,7 +32,9 @@ pub fn tokio_rt() -> &'static tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .max_blocking_threads(12)
-            .thread_keep_alive(std::time::Duration::from_secs(15))
+            // Luồng blocking rảnh thoát sau 5s (thay vì 15s): heap cục bộ của luồng đó được trả về chung,
+            // `mi_collect` ở luồng khác mới thu hồi được phần RAM rảnh còn giữ trong heap luồng.
+            .thread_keep_alive(std::time::Duration::from_secs(5))
             .enable_all()
             .build()
             .expect("khoi tao tokio runtime that bai")

@@ -16,6 +16,16 @@ mod win {
     extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
         fn K32EmptyWorkingSet(process: *mut c_void) -> i32;
+        fn GetProcessHeap() -> *mut c_void;
+        fn HeapCompact(heap: *mut c_void, flags: u32) -> usize;
+    }
+
+    pub fn compact_default_heap() {
+        // SAFETY: `GetProcessHeap` trả handle heap mặc định của tiến trình (luôn hợp lệ); `HeapCompact`
+        // tự khoá heap trong lúc gom và an toàn khi gọi từ mọi luồng.
+        unsafe {
+            let _ = HeapCompact(GetProcessHeap(), 0);
+        }
     }
 
     pub fn empty_working_set() -> bool {
@@ -35,3 +45,14 @@ pub fn trim_working_set() -> bool {
 pub fn trim_working_set() -> bool {
     false
 }
+
+/// Gom các khối trống của heap mặc định tiến trình (`HeapCompact`) để trả trang về hệ điều hành.
+/// Heap này chứa mọi cấp phát C (SQLCipher, OpenSSL, zstd…) — nằm ngoài `mimalloc`.
+#[cfg(target_os = "windows")]
+pub fn compact_process_heap() {
+    win::compact_default_heap();
+}
+
+/// Nền tảng khác: không làm gì.
+#[cfg(not(target_os = "windows"))]
+pub fn compact_process_heap() {}

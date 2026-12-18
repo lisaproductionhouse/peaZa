@@ -20,6 +20,31 @@ pub mod zalo_emoji_font;
 /// Hệ thống gửi `("system-event", payload)` vào kênh này.
 pub type EventTx = zalo_app::EventTx;
 
+/// Biểu tượng ứng dụng thu nhỏ ≤ 256×256, giải mã **một lần** dùng chung cho khay hệ thống và cửa sổ.
+/// `assets/zalux.png` gốc lớn (hơn 1200px ≈ 6 MB RGBA mỗi lần giải mã) nên không bao giờ giữ bản gốc
+/// và không giải mã lại nhiều lần.
+pub fn app_icon_256() -> Option<&'static image::RgbaImage> {
+    static ICON: std::sync::OnceLock<Option<image::RgbaImage>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        let im = image::load_from_memory(include_bytes!("../../assets/zalux.png")).ok()?;
+        Some(shrink_icon(im.into_rgba8(), 256))
+    })
+    .as_ref()
+}
+
+/// Thu nhỏ (giữ tỉ lệ) sao cho cạnh dài nhất ≤ `max_side`; ảnh nhỏ hơn được giữ nguyên.
+fn shrink_icon(rgba: image::RgbaImage, max_side: u32) -> image::RgbaImage {
+    let (w, h) = rgba.dimensions();
+    let side = w.max(h);
+    if w == 0 || h == 0 || side <= max_side {
+        return rgba;
+    }
+    let scale = max_side as f32 / side as f32;
+    let nw = ((w as f32 * scale).round() as u32).max(1);
+    let nh = ((h as f32 * scale).round() as u32).max(1);
+    image::imageops::resize(&rgba, nw, nh, image::imageops::FilterType::CatmullRom)
+}
+
 /// Cờ "đang thoát thật" — phân biệt đóng cửa sổ sang tray vs thoát hẳn app.
 static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

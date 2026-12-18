@@ -47,6 +47,7 @@ impl AppCore {
         // Bạn bè & OA đã theo dõi (1-1): dùng cache singleflight dùng chung `fetch_friends_raw`
         // (`count: 20000, incInvalid: 1, actiontime: 0`), dùng chung giữa Danh bạ và Đồng bộ.
         let raw_friends = self.fetch_friends_raw(false).await?;
+        crate::memmark::mark("threads:friends-fetched");
         if !self.check_session_guard(&guard) {
             return Err("phiên đã thay đổi".into());
         }
@@ -114,6 +115,7 @@ impl AppCore {
                 is_cloud,
             ));
         }
+        crate::memmark::mark("threads:friends-processed");
         if send2me_id_found.is_some() || !friend_db_ops.is_empty() {
             let db_fr = self.db.clone();
             let core_chk = self.clone();
@@ -268,6 +270,7 @@ impl AppCore {
             }
         }
         let _ = seen_groups;
+        crate::memmark::mark("threads:groups-done");
 
         // Tin nhắn cuối + số chưa đọc (preloadconvers/get-last-msgs) và cache SQLite.
         let mut unread: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -327,6 +330,7 @@ impl AppCore {
         if !self.check_session_guard(&guard) {
             return Err("phiên đã thay đổi".into());
         }
+        crate::memmark::mark("threads:preload-fetched");
         let mut group_tip_ts: std::collections::HashMap<String, i64> =
             std::collections::HashMap::new();
         let mut had_new_1v1 = false;
@@ -410,6 +414,7 @@ impl AppCore {
                 else {
                     return Err("phiên đã thay đổi".into());
                 };
+                crate::memmark::mark("threads:preload-ingested");
                 for tid in pre_unread {
                     unread.insert(tid);
                 }
@@ -862,6 +867,7 @@ impl AppCore {
                 t["hasMyMsg"] = json!(true);
             }
         }
+        crate::memmark::mark("threads:built");
         self.db.shrink_memory();
         let unread_count = out
             .iter()
