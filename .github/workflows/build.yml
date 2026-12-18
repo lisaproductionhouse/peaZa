@@ -4,6 +4,16 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      features:
+        description: 'Cargo features (để trống nếu build bản thường)'
+        required: false
+        default: ''
+        type: choice
+        options:
+          - ''
+          - ram-probe
+          - system-alloc
 
 jobs:
   build-windows:
@@ -29,7 +39,14 @@ jobs:
           arch: x64
 
       - name: Build peaZa.exe
-        run: cargo build --release --bin peaZa
+        shell: pwsh
+        run: |
+          $feat = "${{ inputs.features }}"
+          if ([string]::IsNullOrWhiteSpace($feat)) {
+            cargo build --release --bin peaZa
+          } else {
+            cargo build --release --bin peaZa --features $feat
+          }
 
       - name: Package Portable ZIP
         shell: pwsh
@@ -40,5 +57,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: peaZa-portable
+          name: peaZa-portable${{ inputs.features && format('-{0}', inputs.features) || '' }}
           path: dist/peaZa-portable.zip
