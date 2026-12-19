@@ -1,55 +1,26 @@
-name: Build peaZa Portable
-
-on:
-  push:
-    branches: [main]
-  workflow_dispatch:
-
-jobs:
-  build-windows:
+build-fast-ram-probe:
     runs-on: windows-latest
-    strategy:
-      matrix:
-        include:
-          - name: peaZa-portable-hybrid-alloc
-            cargo_args: --release --features hybrid-alloc
-            exe_path: target/release/peaZa.exe
-          - name: peaZa-portable-fast-ram-probe
-            cargo_args: --profile fast --features ram-probe
-            exe_path: target/fast/peaZa.exe
-
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Setup build tools (CMake, NASM, Strawberry Perl)
+      - name: Build fast + ram-probe (kèm PDB)
         shell: pwsh
         run: |
-          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) { choco install cmake --installargs 'ADD_CMAKE_TO_PATH=System' -y }
-          if (-not (Test-Path "C:\Program Files\NASM\nasm.exe")) { choco install nasm -y }
-          if (-not (Test-Path "C:\Strawberry\perl\bin\perl.exe")) { choco install strawberryperl -y }
-          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          cargo build --profile fast --features ram-probe
 
-      - uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-
-      - name: Build peaZa.exe (${{ matrix.name }})
-        shell: pwsh
-        run: cargo build --bin peaZa ${{ matrix.cargo_args }}
-
-      - name: Package Portable ZIP
+      - name: Package portable with PDB
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/peaZa | Out-Null
-          Copy-Item "${{ matrix.exe_path }}" dist/peaZa/peaZa.exe -Force
-          Compress-Archive -Path dist/peaZa/* -DestinationPath dist/${{ matrix.name }}.zip -Force
+          Copy-Item "target/fast/peaZa.exe" dist/peaZa/peaZa.exe
+          Copy-Item "target/fast/peaZa.pdb" dist/peaZa/peaZa.pdb -ErrorAction Stop
+          Compress-Archive -Path dist/peaZa/* -DestinationPath peaZa-portable-fast-ram-probe.zip -Force
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.name }}
-          path: dist/${{ matrix.name }}.zip
+          name: peaZa-portable-fast-ram-probe
+          path: peaZa-portable-fast-ram-probe.zip
