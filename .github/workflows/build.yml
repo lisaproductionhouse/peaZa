@@ -6,14 +6,10 @@ on:
   workflow_dispatch:
     inputs:
       features:
-        description: 'Cargo features (để trống nếu build bản thường)'
+        description: 'Cargo features (vd: ram-probe hoặc hybrid-alloc,ram-probe)'
         required: false
-        default: ''
-        type: choice
-        options:
-          - ''
-          - ram-probe
-          - system-alloc
+        default: 'hybrid-alloc,ram-probe'
+        type: string
 
 jobs:
   build-windows:
@@ -41,11 +37,14 @@ jobs:
       - name: Build peaZa.exe
         shell: pwsh
         run: |
-          $feat = "${{ inputs.features }}"
+          $feat = "${{ inputs.features }}".Trim()
           if ([string]::IsNullOrWhiteSpace($feat)) {
             cargo build --release --bin peaZa
+            "ARTIFACT_NAME=peaZa-portable" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           } else {
             cargo build --release --bin peaZa --features $feat
+            $safeName = $feat -replace ',', '-' -replace '\s+', ''
+            "ARTIFACT_NAME=peaZa-portable-$safeName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           }
 
       - name: Package Portable ZIP
@@ -57,5 +56,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: peaZa-portable${{ inputs.features && format('-{0}', inputs.features) || '' }}
+          name: ${{ env.ARTIFACT_NAME }}
           path: dist/peaZa-portable.zip

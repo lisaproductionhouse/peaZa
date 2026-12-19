@@ -140,6 +140,19 @@ pub fn start_periodic_refresh(store: Entity<AppStore>, cx: &mut App) {
         let logged_in = cx.update(|cx| store.read(cx).logged_in);
         if logged_in {
             load_threads_async(store.clone(), cx).await;
+            // Đang ẩn xuống khay: lần làm mới vừa chạm lại hàng chục MB trang nhớ (phân tích JSON hội
+            // thoại) → thu working set ngay, thay vì chờ chu kỳ thu gọn kế tiếp, để RAM hiển thị ở khay
+            // luôn thấp.
+            if cx.update(|cx| cx.windows().is_empty() && !system::is_quitting()) {
+                let _ = spawn_bg(async move {
+                    let _ = tokio::task::spawn_blocking(|| {
+                        crate::app::media_cache::purge_allocator_memory();
+                        system::memory::trim_working_set();
+                    })
+                    .await;
+                })
+                .await;
+            }
         }
     })
     .detach();

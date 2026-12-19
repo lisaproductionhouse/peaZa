@@ -4,9 +4,22 @@
     windows_subsystem = "windows"
 )]
 
-#[cfg(all(not(feature = "ram-probe"), not(feature = "system-alloc")))]
+#[cfg(all(
+    not(feature = "ram-probe"),
+    not(feature = "system-alloc"),
+    not(feature = "hybrid-alloc")
+))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+// Thử nghiệm A/B (`--features hybrid-alloc`): `mimalloc` cho khối nhỏ/vừa, heap hệ thống cho khối ≥ 1 MiB.
+#[cfg(all(
+    not(feature = "ram-probe"),
+    not(feature = "system-alloc"),
+    feature = "hybrid-alloc"
+))]
+#[global_allocator]
+static GLOBAL: system::hybrid_alloc::HybridAlloc = system::hybrid_alloc::HybridAlloc;
 
 // Thử nghiệm A/B (`--features system-alloc`): dùng bộ cấp phát hệ thống (Windows Heap) thay `mimalloc`
 // để so sánh RAM `private`/`ws` giữa hai bộ cấp phát. Mặc định TẮT.

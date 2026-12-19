@@ -79,6 +79,9 @@ ram-probe = []
 # Thử nghiệm A/B bộ cấp phát: bỏ `mimalloc`, dùng `std::alloc::System` (Windows Heap). Mặc định TẮT.
 # Build: `cargo build --release --features system-alloc`; so `private`/`ws` trong `data/app.log`.
 system-alloc = []
+# Bộ cấp phát lai: `mimalloc` cho đối tượng nhỏ/vừa, heap hệ thống Windows cho khối ≥ 1 MiB (bộ đệm giải mã
+# ảnh, JSON lớn…) để RAM được trả về hệ điều hành ngay khi giải phóng. Mặc định TẮT (thử nghiệm A/B).
+hybrid-alloc = []
 
 [package.metadata.deb]
 name = "peaZa"

@@ -107,12 +107,16 @@ pub fn log_map(tag: &str) {
                 let top = s
                     .top
                     .iter()
-                    .map(|(base, commit, total, rust)| {
+                    .map(|(base, commit, total, label)| {
                         format!(
                             "0x{base:x}={}MB/{}MB{}",
                             mb(*commit as u64),
                             mb(*total as u64),
-                            if *rust { "*rust-heap" } else { "" }
+                            if label.is_empty() {
+                                String::new()
+                            } else {
+                                format!("*{label}")
+                            }
                         )
                     })
                     .collect::<Vec<_>>()
@@ -342,6 +346,8 @@ mod vmap {
             buffer: *mut MemoryBasicInformation,
             length: usize,
         ) -> usize;
+        fn GetProcessHeaps(count: u32, handles: *mut *mut c_void) -> u32;
+        fn GetProcessHeap() -> *mut c_void;
     }
 
     const MEM_COMMIT: u32 = 0x1000;
@@ -363,8 +369,9 @@ mod vmap {
         pub mapped_commit: usize,
         pub image_commit: usize,
         pub regions: u32,
-        /// `(địa chỉ gốc, commit, commit+reserve, có chứa heap Rust)`, giảm dần theo commit.
-        pub top: Vec<(usize, usize, usize, bool)>,
+        /// `(địa chỉ gốc, commit, commit+reserve, nhãn)`, giảm dần theo commit. Nhãn: `rust-heap` (khối chứa
+        /// heap Rust), `proc-heap` (heap mặc định của tiến trình), `win32-heap` (heap Win32 khác), hoặc rỗng.
+        pub top: Vec<(usize, usize, usize, &'static str)>,
     }
 
     pub fn summarize() -> Option<Summary> {
@@ -430,6 +437,23 @@ mod vmap {
         }
         drop(probe);
 
+        // Nhận diện heap Win32: trên x64, handle heap = địa chỉ đầu của đoạn (segment) đầu tiên.
+        let mut heap_label: HashMap<usize, &'static str> = HashMap::new();
+        // SAFETY: `GetProcessHeaps` ghi tối đa 64 handle vào mảng cục bộ; `GetProcessHeap` luôn hợp lệ.
+        unsafe {
+            let default_heap = GetProcessHeap() as usize;
+            let mut handles = [std::ptr::null_mut::<c_void>(); 64];
+            let n = (GetProcessHeaps(handles.len() as u32, handles.as_mut_ptr()) as usize)
+                .min(handles.len());
+            for h in &handles[..n] {
+                let key = *h as usize;
+                heap_label.insert(
+                    key,
+                    if key == default_heap { "proc-heap" } else { "win32-heap" },
+                );
+            }
+        }
+
         let mut list: Vec<(usize, Agg)> = per_base
             .into_iter()
             .filter(|(_, a)| a.commit > 0)
@@ -438,7 +462,14 @@ mod vmap {
         sum.top = list
             .into_iter()
             .take(10)
-            .map(|(base, a)| (base, a.commit, a.commit + a.reserve, base == rust_base))
+            .map(|(base, a)| {
+                let label = if base == rust_base {
+                    "rust-heap"
+                } else {
+                    heap_label.get(&base).copied().unwrap_or("")
+                };
+                (base, a.commit, a.commit + a.reserve, label)
+            })
             .collect();
         Some(sum)
     }
@@ -495,7 +526,13 @@ static LIVE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 #[cfg(feature = "ram-probe")]
 static PEAK_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// `GlobalAlloc` bọc `mimalloc` và đếm số byte đang sống + đỉnh. Chỉ được đăng ký làm
+/// Bộ cấp phát thật nằm bên dưới bộ đếm: `mimalloc`, hoặc bộ cấp phát lai khi bật `hybrid-alloc`.
+#[cfg(all(feature = "ram-probe", feature = "hybrid-alloc"))]
+static INNER: crate::system::hybrid_alloc::HybridAlloc = crate::system::hybrid_alloc::HybridAlloc;
+#[cfg(all(feature = "ram-probe", not(feature = "hybrid-alloc")))]
+static INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// `GlobalAlloc` bọc bộ cấp phát thật (`INNER`) và đếm số byte đang sống + đỉnh. Chỉ được đăng ký làm
 /// `#[global_allocator]` khi bật feature `ram-probe` (xem `main.rs`); bản thường không tốn gì.
 #[cfg(feature = "ram-probe")]
 pub struct CountingAlloc;
@@ -563,7 +600,7 @@ fn note_grow(by: usize) {
 #[cfg(feature = "ram-probe")]
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let p = mimalloc::MiMalloc.alloc(layout);
+        let p = INNER.alloc(layout);
         if !p.is_null() {
             note_grow(layout.size());
             if layout.size() >= BIG_ALLOC_BYTES {
@@ -574,7 +611,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let p = mimalloc::MiMalloc.alloc_zeroed(layout);
+        let p = INNER.alloc_zeroed(layout);
         if !p.is_null() {
             note_grow(layout.size());
             if layout.size() >= BIG_ALLOC_BYTES {
@@ -585,12 +622,12 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        mimalloc::MiMalloc.dealloc(ptr, layout);
+        INNER.dealloc(ptr, layout);
         LIVE_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let p = mimalloc::MiMalloc.realloc(ptr, layout, new_size);
+        let p = INNER.realloc(ptr, layout, new_size);
         if !p.is_null() {
             if new_size >= layout.size() {
                 note_grow(new_size - layout.size());
