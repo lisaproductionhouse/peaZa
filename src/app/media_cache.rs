@@ -752,7 +752,7 @@ pub fn zalux_logo() -> Option<Arc<RenderImage>> {
     LOGO_IMG
         .get_or_init(|| {
             // ≤ 512px là đủ cho mọi chỗ hiển thị logo; không giữ ảnh gốc (có thể rất lớn) suốt đời tiến trình.
-            decode_bytes_to_render_image_sized(include_bytes!("../../assets/zalux.png"), 512, 0)
+            decode_bytes_to_render_image_sized(include_bytes!("../../assets/peaZa.png"), 512, 0)
         })
         .clone()
 }
