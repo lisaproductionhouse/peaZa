@@ -1,26 +1,50 @@
-build-fast-ram-probe:
+name: Build peaZa Portable
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-fast-ram-probe:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
 
-      - name: Build fast + ram-probe (kèm PDB)
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Setup build tools (CMake, NASM, Strawberry Perl)
         shell: pwsh
         run: |
-          cargo build --profile fast --features ram-probe
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) { choco install cmake --installargs 'ADD_CMAKE_TO_PATH=System' -y }
+          if (-not (Test-Path "C:\Program Files\NASM\nasm.exe")) { choco install nasm -y }
+          if (-not (Test-Path "C:\Strawberry\perl\bin\perl.exe")) { choco install strawberryperl -y }
+          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Package portable with PDB
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build peaZa.exe (fast + ram-probe + PDB)
+        shell: pwsh
+        run: cargo build --bin peaZa --profile fast --features ram-probe
+
+      - name: Package Portable ZIP (kèm PDB)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/peaZa | Out-Null
-          Copy-Item "target/fast/peaZa.exe" dist/peaZa/peaZa.exe
-          Copy-Item "target/fast/peaZa.pdb" dist/peaZa/peaZa.pdb -ErrorAction Stop
-          Compress-Archive -Path dist/peaZa/* -DestinationPath peaZa-portable-fast-ram-probe.zip -Force
+          Copy-Item "target/fast/peaZa.exe" dist/peaZa/peaZa.exe -Force
+          if (Test-Path "target/fast/peaZa.pdb") {
+            Copy-Item "target/fast/peaZa.pdb" dist/peaZa/peaZa.pdb -Force
+          } else {
+            Write-Warning "Không tìm thấy target/fast/peaZa.pdb! Kiểm tra lại debug=1 trong [profile.fast] của Cargo.toml."
+          }
+          Compress-Archive -Path dist/peaZa/* -DestinationPath dist/peaZa-portable-fast-ram-probe.zip -Force
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: peaZa-portable-fast-ram-probe
-          path: peaZa-portable-fast-ram-probe.zip
+          path: dist/peaZa-portable-fast-ram-probe.zip

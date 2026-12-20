@@ -393,6 +393,11 @@ impl AppCore {
             let dir_bg = dir.clone();
             let key_bg = key.clone();
             let raw_vec = raw.to_vec();
+            // Xếp hàng giải mã từng ảnh một (xem `special_decode_sem`).
+            let _permit = special_decode_sem()
+                .acquire()
+                .await
+                .map_err(|e| e.to_string())?;
             tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
                 let tmp = dir_bg.join(format!("{key_bg}-{}.src", nonce()));
                 std::fs::write(&tmp, &raw_vec).map_err(|e| e.to_string())?;
@@ -466,6 +471,17 @@ impl AppCore {
         let out_tmp = dir.join(format!("{key}-{w}-{}.png.tmp", nonce()));
         let tmp_for_task = tmp.clone();
         let out_for_task = out_tmp.clone();
+        // Codec đặc biệt (JXL/AVIF/HEIC) tốn rất nhiều RAM tạm → xếp hàng từng ảnh một.
+        let _special_permit = if is_native_image_bytes(&bytes) {
+            None
+        } else {
+            Some(
+                special_decode_sem()
+                    .acquire()
+                    .await
+                    .map_err(|e| e.to_string())?,
+            )
+        };
         // Decode/scale ảnh trên blocking pool bằng pure-Rust `image` + `jxl-oxide` (hỗ trợ đầy đủ
         // PNG/JPEG/WebP/GIF/BMP và JPEG XL `.jxl` từ CDN Zalo; fallback `ffmpeg` cho codec lạ, 0 GTK/GDK).
         // Không bao giờ upscale ảnh gốc nhỏ hơn `w` để tránh làm mờ ảnh avatar/cover khi mở lightbox.
@@ -2271,6 +2287,15 @@ pub fn photo_host_allowed(host: &str) -> bool {
         || h.ends_with(".giphy.com")
         || h.ends_with(".tenor.com")
         || h.ends_with(".zalo.me")
+}
+
+/// Giới hạn số lượt giải mã codec đặc biệt (JPEG XL/AVIF/HEIC) chạy song song. CDN Zalo trả ảnh JXL làm
+/// mặc định; mỗi lượt giữ ~25–30 byte/pixel (mặt phẳng f32 + bản RGBA8 + PNG), tức ~100 MiB cho ảnh
+/// 2,6 MP. Mở một nhóm nhiều ảnh từng tạo đỉnh commit 400–600 MB vì mọi ảnh giải mã cùng lúc. `jxl-oxide`
+/// vốn đã dùng nhiều luồng bên trong mỗi lượt nên xếp hàng từng ảnh một gần như không làm chậm.
+fn special_decode_sem() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(1))
 }
 
 /// Giải mã mọi định dạng ảnh từ CDN Zalo không cần GTK/GDK:

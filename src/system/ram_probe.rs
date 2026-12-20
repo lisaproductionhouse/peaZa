@@ -526,10 +526,8 @@ static LIVE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 #[cfg(feature = "ram-probe")]
 static PEAK_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Bộ cấp phát thật nằm bên dưới bộ đếm: `mimalloc`, hoặc bộ cấp phát lai khi bật `hybrid-alloc`.
-#[cfg(all(feature = "ram-probe", feature = "hybrid-alloc"))]
-static INNER: crate::system::hybrid_alloc::HybridAlloc = crate::system::hybrid_alloc::HybridAlloc;
-#[cfg(all(feature = "ram-probe", not(feature = "hybrid-alloc")))]
+/// Bộ cấp phát thật nằm bên dưới bộ đếm (`mimalloc`).
+#[cfg(feature = "ram-probe")]
 static INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// `GlobalAlloc` bọc bộ cấp phát thật (`INNER`) và đếm số byte đang sống + đỉnh. Chỉ được đăng ký làm
