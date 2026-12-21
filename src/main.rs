@@ -25,6 +25,8 @@ static TRAY_TRIM_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 const TRAY_TRIM_DELAY_SECS: u64 = 10;
 /// Trong lúc còn ở khay, thu lại working set mỗi bấy nhiêu giây (nền vẫn chạm lại một số trang).
 const TRAY_RETRIM_EVERY_SECS: u64 = 60;
+/// Chu kỳ gom khối trống của bộ cấp phát khi cửa sổ đang mở (giây).
+const IDLE_PURGE_EVERY_SECS: u64 = 90;
 
 #[allow(dead_code)]
 mod api;
@@ -795,6 +797,28 @@ fn main() {
         );
         cx.activate(true);
         system::ram_probe::log_now("startup:window-opened");
+
+        // Thu hồi RAM rảnh định kỳ ngay cả khi cửa sổ đang mở: sau các đợt giải mã ảnh/JSON lớn, heap
+        // `mimalloc` giữ lại hàng trăm MB đã giải phóng mà không có gì kích hoạt trả về cho hệ điều hành
+        // (vòng thu gọn ở khay chỉ chạy khi cửa sổ đã đóng). Chỉ gom khối trống, không xoá cache nào.
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(IDLE_PURGE_EVERY_SECS))
+                    .await;
+                if system::is_quitting() {
+                    break;
+                }
+                let _ = app::spawn_bg(async move {
+                    let _ = tokio::task::spawn_blocking(|| {
+                        app::media_cache::purge_allocator_memory();
+                    })
+                    .await;
+                })
+                .await;
+            }
+        })
+        .detach();
     });
 
     drop(_tokio_guard);
