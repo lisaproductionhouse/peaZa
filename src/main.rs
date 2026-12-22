@@ -8,13 +8,13 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-// Thử nghiệm A/B (`--features system-alloc`): dùng bộ cấp phát hệ thống (Windows Heap) thay `mimalloc`
-// để so sánh RAM `private`/`ws` giữa hai bộ cấp phát. Mặc định TẮT.
+// Mặc định (`system-alloc`): bộ cấp phát hệ thống (Windows Heap) thay `mimalloc` — RAM thấp hơn, khối đã
+// giải phóng không bị giữ riêng theo luồng. `--no-default-features` để quay lại `mimalloc` khi so sánh.
 #[cfg(all(not(feature = "ram-probe"), feature = "system-alloc"))]
 #[global_allocator]
 static GLOBAL: std::alloc::System = std::alloc::System;
 
-// Bản đo RAM (`--features ram-probe`): cùng `mimalloc` nhưng có đếm byte heap Rust đang sống.
+// Bản đo RAM (`--features ram-probe`): cùng bộ cấp phát mặc định, thêm đếm byte heap Rust đang sống.
 #[cfg(feature = "ram-probe")]
 #[global_allocator]
 static GLOBAL: system::ram_probe::CountingAlloc = system::ram_probe::CountingAlloc;

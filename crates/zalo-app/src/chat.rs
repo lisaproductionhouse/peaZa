@@ -335,7 +335,7 @@ impl AppCore {
             std::collections::HashMap::new();
         let mut had_new_1v1 = false;
         let mut had_new_oa = false;
-        if let Ok(p) = preload_res {
+        if let Ok(mut p) = preload_res {
             if let Some(arr) = p
                 .get("data")
                 .and_then(|d| d.get("clearUnreads"))
@@ -359,41 +359,27 @@ impl AppCore {
                     }
                 }
             }
-            let preload_msgs: Vec<(Value, bool, bool)> = p
-                .pointer("/data/msgs")
-                .and_then(|x| x.as_array())
-                .into_iter()
-                .flatten()
-                .map(|m| (m.clone(), false, false))
-                .chain(
-                    p.pointer("/data/groupMsgs")
-                        .and_then(|x| x.as_array())
-                        .into_iter()
-                        .flatten()
-                        .map(|m| (m.clone(), true, false)),
-                )
-                .chain(
-                    p.pointer("/data/pageMsgs")
-                        .and_then(|x| x.as_array())
-                        .into_iter()
-                        .flatten()
-                        .map(|m| (m.clone(), false, true)),
-                )
-                .chain(
-                    p.pointer("/data/oaMsgs")
-                        .and_then(|x| x.as_array())
-                        .into_iter()
-                        .flatten()
-                        .map(|m| (m.clone(), false, true)),
-                )
-                .chain(
-                    p.pointer("/data/znsMsgs")
-                        .and_then(|x| x.as_array())
-                        .into_iter()
-                        .flatten()
-                        .map(|m| (m.clone(), false, true)),
-                )
-                .collect();
+            // Lấy THẲNG các mảng tin nhắn ra khỏi `p` (không `clone`): bản cũ sao chép sâu từng tin nên đỉnh RAM
+            // gấp đôi kích thước phản hồi (hàng chục MB JSON → hàng trăm MB cây `Value` khi đăng nhập thiết bị
+            // mới hoặc đồng bộ sau nhiều ngày). Thứ tự và cờ (nhóm/trang) giữ nguyên như trước.
+            let mut preload_msgs: Vec<(Value, bool, bool)> = Vec::new();
+            for (ptr, is_group, is_page) in [
+                ("/data/msgs", false, false),
+                ("/data/groupMsgs", true, false),
+                ("/data/pageMsgs", false, true),
+                ("/data/oaMsgs", false, true),
+                ("/data/znsMsgs", false, true),
+            ] {
+                if let Some(arr) = p.pointer_mut(ptr).and_then(|x| x.as_array_mut()) {
+                    preload_msgs.extend(
+                        std::mem::take(arr)
+                            .into_iter()
+                            .map(|m| (m, is_group, is_page)),
+                    );
+                }
+            }
+            // Giải phóng phần còn lại của phản hồi trước khi ingest (chạy lâu trên blocking pool).
+            drop(p);
             if !preload_msgs.is_empty() {
                 let core_pre = self.clone();
                 let guard_pre = guard.clone();
