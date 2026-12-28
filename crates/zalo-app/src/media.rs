@@ -2410,10 +2410,8 @@ pub(crate) fn normalize_image_for_upload(path: &Path, tmp_dir: &Path) -> PathBuf
 fn decode_jxl_image(path: &std::path::Path) -> Result<image::DynamicImage, String> {
     let jxl = jxl_oxide::JxlImage::builder()
         // Giải mã đơn luồng ngay trên luồng blocking đang gọi (không dùng pool rayon toàn cục).
-        // Đo thực tế: các mặt phẳng f32 (3 × 11–14 MiB mỗi ảnh) do luồng rayon cấp phát nhưng luồng khác
-        // giải phóng; `mimalloc` giữ khối đó trong heap của luồng rayon (rảnh mãi mãi, không bao giờ xử lý
-        // danh sách free chéo luồng) nên heap Rust sống ~30 MB mà arena vẫn giữ 170–200 MB suốt hàng giờ.
-        // Đơn luồng: cấp phát và giải phóng cùng một luồng, luồng thoát sau 5s rảnh → RAM được thu hồi.
+        // Tránh giữ thêm ~12–16 luồng rayon thường trực (mỗi luồng tốn stack + bộ nhớ riêng); giải mã
+        // đã được xếp hàng từng ảnh một nên đơn luồng là đủ.
         .pool(jxl_oxide::JxlThreadPool::none())
         .open(path)
         .map_err(|e| format!("jxl open: {e}"))?;

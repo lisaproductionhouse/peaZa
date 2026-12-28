@@ -20,7 +20,7 @@ use serde_json::Value;
 
 use crate::api;
 use crate::app::{
-    AppStore, LightboxItem, MsgPreviewModalState, ReminderDetailState, call_actions, chat_actions,
+    AppStore, LightboxItem, MsgPreviewModalState, ReminderDetailState, chat_actions,
     media_actions, social_actions, spawn_bg,
 };
 use crate::i18n::{Lang, t, tr};
@@ -5340,7 +5340,7 @@ fn render_bank_card(
 // ---------------------------------------------------------------------------
 
 fn render_call_bubble(
-    store: &Entity<AppStore>,
+    _store: &Entity<AppStore>,
     msg: &api::Message,
     att: &api::Attachment,
     is_group: bool,
@@ -5398,9 +5398,6 @@ fn render_call_bubble(
         IconKind::Phone
     };
     let tone = if miss { pal.danger } else { pal.accent_fg };
-    let st = store.clone();
-    let seed = hash_u64(&format!("{}-{}", msg.id, msg.ts));
-
     let sub_label = if is_group {
         if is_video {
             t(lang, "Cuộc gọi video nhóm", "Group video call")
@@ -5448,40 +5445,6 @@ fn render_call_bubble(
                             .text_color(pal.muted)
                             .child(format!("· {dur}")),
                     )
-                }),
-        )
-        .child(
-            div()
-                .id(ElementId::Name(SharedString::from(format!("call-ag-{seed:x}"))))
-                .mt(px(2.0))
-                .py(px(6.0))
-                .rounded(px(8.0))
-                .bg(pal.surface2)
-                .border_1()
-                .border_color(pal.border_strong)
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(6.0))
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(pal.accent_fg)
-                .cursor_pointer()
-                .hover(move |s| s.bg(pal.accent_soft))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    call_actions::start_call(st.clone(), is_video, cx);
-                })
-                .child(icon(
-                    if is_video { IconKind::Video } else { IconKind::Phone },
-                    13.5,
-                    pal.accent_fg,
-                ))
-                .child(if is_group {
-                    t(lang, "Gọi nhóm", "Group call")
-                } else {
-                    t(lang, "Gọi lại", "Call back")
                 }),
         )
         .into_any_element()

@@ -17,7 +17,7 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState};
 
 use crate::api;
-use crate::app::{AppStore, call_actions, social_actions, spawn_bg};
+use crate::app::{AppStore, social_actions, spawn_bg, sync_actions};
 use crate::i18n::t;
 use crate::ui::common::{action_btn, modal_backdrop, modal_header, render_avatar};
 use crate::ui::icons::{IconKind, icon};
@@ -981,7 +981,7 @@ impl Render for ProfileModalView {
                                                     s.sync_open = true;
                                                     cx.notify();
                                                 });
-                                                call_actions::sync_check(st_sync.clone(), cx);
+                                                sync_actions::sync_check(st_sync.clone(), cx);
                                             })
                                             .child(icon(IconKind::Cloud, 13.5, fg))
                                             .child(t(lang, "Đồng bộ tin nhắn", "Sync messages"))

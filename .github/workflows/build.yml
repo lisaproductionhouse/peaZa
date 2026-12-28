@@ -8,25 +8,12 @@ on:
 jobs:
   build-windows:
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: default
-            flags: ""
-            artifact: peaZa-portable
-          - name: no-default-features
-            flags: "--no-default-features"
-            artifact: peaZa-portable-no-default-features
-
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.name }}
 
       - name: Setup build tools (CMake, NASM, Strawberry Perl)
         shell: pwsh
@@ -41,17 +28,17 @@ jobs:
         with:
           arch: x64
 
-      - name: Build peaZa.exe (${{ matrix.name }})
-        run: cargo build --release --bin peaZa ${{ matrix.flags }}
+      - name: Build peaZa.exe
+        run: cargo build --release --bin peaZa
 
       - name: Package Portable ZIP
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/peaZa | Out-Null
           Copy-Item target/release/peaZa.exe dist/peaZa/peaZa.exe -Force
-          Compress-Archive -Path dist/peaZa/* -DestinationPath dist/${{ matrix.artifact }}.zip -Force
+          Compress-Archive -Path dist/peaZa/* -DestinationPath dist/peaZa-portable.zip -Force
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}.zip
+          name: peaZa-portable
+          path: dist/peaZa-portable.zip

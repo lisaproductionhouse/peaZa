@@ -301,9 +301,7 @@ fn flush_dropped_images_inner(window: Option<&mut gpui::Window>, cx: &mut gpui::
                 *g = std::time::Instant::now();
                 DROPPED_BYTES_SINCE_PURGE.store(0, Ordering::Relaxed);
                 drop(g);
-                // Thu gom nhanh heap của luồng UI (không force chặn khung hình 30/120Hz)
-                // và đẩy việc trả trang RAM sâu (`mi_collect(true)` + `malloc_trim`) sang nền.
-                collect_ui_thread_soft();
+                // Đẩy việc trả trang RAM (`HeapCompact` / `malloc_trim`) sang nền.
                 schedule_background_purge();
             }
         }
@@ -322,16 +320,6 @@ pub fn flush_dropped_images_in_window(window: &mut gpui::Window, cx: &mut gpui::
     flush_dropped_images_inner(Some(window), cx)
 }
 
-fn collect_ui_thread_soft() {
-    #[cfg(not(feature = "system-alloc"))]
-    unsafe {
-        extern "C" {
-            fn mi_collect(force: bool);
-        }
-        mi_collect(false);
-    }
-}
-
 fn schedule_background_purge() {
     if BG_PURGE_INFLIGHT
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -345,16 +333,9 @@ fn schedule_background_purge() {
     });
 }
 
-/// Yêu cầu bộ cấp phát `mimalloc` (Rust) & `glibc` (SQLite/Mesa) trả ngay các trang RAM rảnh về OS.
+/// Trả các trang RAM rảnh về hệ điều hành (heap tiến trình trên Windows, `glibc` trên Linux).
 pub fn purge_allocator_memory() {
-    #[cfg(not(feature = "system-alloc"))]
-    unsafe {
-        extern "C" {
-            fn mi_collect(force: bool);
-        }
-        mi_collect(true);
-    }
-    // Heap C của tiến trình (SQLCipher/OpenSSL/zstd…): gom các khối trống để trả trang về hệ điều hành.
+    // Heap tiến trình (Rust + SQLCipher/OpenSSL/zstd…): gom các khối trống để trả trang về hệ điều hành.
     crate::system::memory::compact_process_heap();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
@@ -752,7 +733,7 @@ pub fn zalux_logo() -> Option<Arc<RenderImage>> {
     LOGO_IMG
         .get_or_init(|| {
             // ≤ 512px là đủ cho mọi chỗ hiển thị logo; không giữ ảnh gốc (có thể rất lớn) suốt đời tiến trình.
-            decode_bytes_to_render_image_sized(include_bytes!("../../assets/peaZa.png"), 512, 0)
+            decode_bytes_to_render_image_sized(include_bytes!("../../assets/zalux.png"), 512, 0)
         })
         .clone()
 }

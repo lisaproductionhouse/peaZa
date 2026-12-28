@@ -21,12 +21,12 @@ pub mod zalo_emoji_font;
 pub type EventTx = zalo_app::EventTx;
 
 /// Biểu tượng ứng dụng thu nhỏ ≤ 256×256, giải mã **một lần** dùng chung cho khay hệ thống và cửa sổ.
-/// `assets/peaZa.png` gốc lớn (hơn 1200px ≈ 6 MB RGBA mỗi lần giải mã) nên không bao giờ giữ bản gốc
+/// `assets/zalux.png` gốc lớn (hơn 1200px ≈ 6 MB RGBA mỗi lần giải mã) nên không bao giờ giữ bản gốc
 /// và không giải mã lại nhiều lần.
 pub fn app_icon_256() -> Option<&'static image::RgbaImage> {
     static ICON: std::sync::OnceLock<Option<image::RgbaImage>> = std::sync::OnceLock::new();
     ICON.get_or_init(|| {
-        let im = image::load_from_memory(include_bytes!("../../assets/peaZa.png")).ok()?;
+        let im = image::load_from_memory(include_bytes!("../../assets/zalux.png")).ok()?;
         Some(shrink_icon(im.into_rgba8(), 256))
     })
     .as_ref()

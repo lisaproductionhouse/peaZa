@@ -447,62 +447,12 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
                 .detach();
             }
         }
-        "call-state" => handle_call_state(store, payload, cx),
-        "call-video" => handle_call_video(store, payload, cx),
-        "call-local-video" => handle_call_local_video(store, payload, cx),
-        "call-peer-cam" => handle_call_peer_cam(store, payload, cx),
-        "call-peer-mute" => {
-            let muted = payload
-                .get("muted")
-                .and_then(|x| x.as_bool())
-                .unwrap_or(false);
-            store.update(cx, |s, cx| {
-                if let Some(c) = s.call_state.as_mut() {
-                    c.peer_muted = muted;
-                    s.emit_active_call_window(cx);
-                    cx.notify();
-                }
-            });
-        }
-        "group-call-state" => handle_group_call_state(store, payload, cx),
-        "group-call-video" => {
-            // `ActiveCallWindowView` đã tự poll khung hình live 30-60Hz độc lập;
-            // chỉ phát notify khi trạng thái `has_media` chuyển từ false -> true để tránh render thừa toàn shell.
-            store.update(cx, |s, cx| {
-                if let Some(g) = s.group_call.as_mut() {
-                    if !g.has_media {
-                        g.has_media = true;
-                        s.emit_active_call_window(cx);
-                        cx.notify();
-                    }
-                }
-            });
-        }
-        "group-call-local-video" => {
-            // `ActiveCallWindowView` đã tự đọc khung video cục bộ trực tiếp từ `zalo_app::call_video`.
-        }
-        "group-call-level" => {
-            if let Some(level) = payload.get("level").and_then(|x| x.as_f64()) {
-                crate::ui::active_call_window::push_mic_level(level as f32);
-            }
-        }
-        "group-call-speaking" => {
-            let Some(ssrc) = payload.get("ssrc").and_then(|x| x.as_u64()) else {
-                return;
-            };
-            let on = payload.get("on").and_then(|x| x.as_bool()).unwrap_or(false);
-            store.update(cx, |s, cx| {
-                if let Some(g) = s.group_call.as_mut() {
-                    g.speaking.retain(|x| *x != ssrc as u32);
-                    if on {
-                        g.speaking.push(ssrc as u32);
-                    }
-                    s.emit_active_call_window(cx);
-                    cx.notify();
-                }
-            });
-        }
-        "group-call-ended" => handle_group_call_ended(store, payload, cx),
+        // Gọi thoại/video không được hỗ trợ trong peaZa: chỉ báo để người dùng trả lời trên điện thoại.
+        "call-state" => notify_unsupported_call(&payload, false),
+        "group-call-state" => notify_unsupported_call(&payload, true),
+        // Sự kiện phụ của cuộc gọi (hình, mức mic, người đang nói…) không còn giao diện nào dùng.
+        "call-video" | "call-local-video" | "call-peer-cam" | "call-peer-mute" | "group-call-video"
+        | "group-call-local-video" | "group-call-level" | "group-call-speaking" | "group-call-ended" => {}
         "data-wiped" => reset_session(store.clone(), cx),
         "logged-out" => {
             reset_session(store.clone(), cx);
@@ -1018,6 +968,33 @@ fn handle_qr_done(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
 // ---------------------------------------------------------------------------
 // Sự kiện cuộc gọi 1-1 & cuộc gọi nhóm
 // ---------------------------------------------------------------------------
+
+/// Cuộc gọi đến không được hỗ trợ: báo đúng một lần cho mỗi cuộc gọi để người dùng nghe máy trên
+/// điện thoại (không đổ chuông liên tục, không mở cửa sổ gọi).
+fn notify_unsupported_call(payload: &Value, is_group: bool) {
+    if payload.get("state").and_then(|x| x.as_str()) != Some("incoming") {
+        return;
+    }
+    static LAST_NOTIFIED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let call_id = payload
+        .get("call_id")
+        .map(|v| v.to_string().trim_matches('"').to_string())
+        .unwrap_or_default();
+    if let Ok(mut last) = LAST_NOTIFIED.lock() {
+        if !call_id.is_empty() && last.as_deref() == Some(call_id.as_str()) {
+            return;
+        }
+        *last = Some(call_id.clone());
+    }
+    let caller = payload
+        .get("name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("Zalo")
+        .to_string();
+    let video = payload.get("video").and_then(|x| x.as_bool()).unwrap_or(false);
+    system::sound::play_notification_sound();
+    system::notification::notify_incoming_call(call_id, caller, video, is_group);
+}
 
 fn handle_call_state(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     let state = payload.get("state").and_then(|x| x.as_str()).unwrap_or("");

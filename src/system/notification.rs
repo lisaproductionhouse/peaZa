@@ -575,8 +575,8 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
             let title = format!("{prefix} · {caller}");
             let body = crate::i18n::t(
                 lang,
-                "Mở cửa sổ cuộc gọi nổi để nghe máy hoặc từ chối.",
-                "Open the floating call window to answer or decline.",
+                "Hãy trả lời trên điện thoại — peaZa không hỗ trợ cuộc gọi.",
+                "Answer on your phone — peaZa does not support calls.",
             );
             #[cfg(target_os = "windows")]
             {

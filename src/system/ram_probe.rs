@@ -526,11 +526,9 @@ static LIVE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 #[cfg(feature = "ram-probe")]
 static PEAK_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Bộ cấp phát thật nằm bên dưới bộ đếm: hệ thống (mặc định, `system-alloc`) hoặc `mimalloc`.
-#[cfg(all(feature = "ram-probe", feature = "system-alloc"))]
+/// Bộ cấp phát thật nằm bên dưới bộ đếm (bộ cấp phát hệ thống, giống bản thường).
+#[cfg(feature = "ram-probe")]
 static INNER: std::alloc::System = std::alloc::System;
-#[cfg(all(feature = "ram-probe", not(feature = "system-alloc")))]
-static INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// `GlobalAlloc` bọc bộ cấp phát thật (`INNER`) và đếm số byte đang sống + đỉnh. Chỉ được đăng ký làm
 /// `#[global_allocator]` khi bật feature `ram-probe` (xem `main.rs`); bản thường không tốn gì.

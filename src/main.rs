@@ -4,17 +4,9 @@
     windows_subsystem = "windows"
 )]
 
-#[cfg(all(not(feature = "ram-probe"), not(feature = "system-alloc")))]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
-// Mặc định (`system-alloc`): bộ cấp phát hệ thống (Windows Heap) thay `mimalloc` — RAM thấp hơn, khối đã
-// giải phóng không bị giữ riêng theo luồng. `--no-default-features` để quay lại `mimalloc` khi so sánh.
-#[cfg(all(not(feature = "ram-probe"), feature = "system-alloc"))]
-#[global_allocator]
-static GLOBAL: std::alloc::System = std::alloc::System;
-
-// Bản đo RAM (`--features ram-probe`): cùng bộ cấp phát mặc định, thêm đếm byte heap Rust đang sống.
+// Bộ cấp phát là `std::alloc::System` (Windows Heap, mặc định của Rust). Đo A/B cùng kịch bản: thấp hơn
+// `mimalloc` ~110–150 MB `private` ở mọi giai đoạn (mimalloc giữ khối đã giải phóng trong heap theo luồng).
+// Bản đo RAM (`--features ram-probe`): cùng bộ cấp phát, thêm đếm byte heap Rust đang sống.
 #[cfg(feature = "ram-probe")]
 #[global_allocator]
 static GLOBAL: system::ram_probe::CountingAlloc = system::ram_probe::CountingAlloc;
@@ -541,16 +533,11 @@ fn main() {
 
         let main_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
         let reopening_main: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
-        let incoming_win: Rc<RefCell<Option<WindowHandle<ui::call_window::IncomingCallWindowView>>>> =
-            Rc::new(RefCell::new(None));
-        let active_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
 
         // Đăng ký bộ lắng nghe mức ứng dụng (sống ngay cả khi cửa sổ chính đang thu gọn xuống khay hệ thống).
         {
             let main_win_sub = main_win.clone();
             let reopening_sub = reopening_main.clone();
-            let incoming_win_sub = incoming_win.clone();
-            let active_win_sub = active_win.clone();
             let boot_win_sub = boot_win.clone();
             let icon_sub = app_icon.clone();
             cx.subscribe(&store, move |store, ev: &app::AppEvent, cx| match ev {
@@ -652,22 +639,6 @@ fn main() {
                         std::thread::sleep(std::time::Duration::from_millis(180));
                         std::process::exit(0);
                     });
-                }
-                app::AppEvent::SyncIncomingCallWindow(popup) => {
-                    ui::call_window::sync_incoming_window(
-                        &mut incoming_win_sub.borrow_mut(),
-                        store.clone(),
-                        popup.clone(),
-                        cx,
-                    );
-                }
-                app::AppEvent::SyncActiveCallWindow(snap) => {
-                    ui::active_call_window::sync_active_call_window(
-                        &mut active_win_sub.borrow_mut(),
-                        store.clone(),
-                        snap.clone(),
-                        cx,
-                    );
                 }
                 _ => {}
             })
@@ -799,7 +770,7 @@ fn main() {
         system::ram_probe::log_now("startup:window-opened");
 
         // Thu hồi RAM rảnh định kỳ ngay cả khi cửa sổ đang mở: sau các đợt giải mã ảnh/JSON lớn, heap
-        // `mimalloc` giữ lại hàng trăm MB đã giải phóng mà không có gì kích hoạt trả về cho hệ điều hành
+        // heap tiến trình còn giữ các khối đã giải phóng mà không có gì kích hoạt trả về cho hệ điều hành
         // (vòng thu gọn ở khay chỉ chạy khi cửa sổ đã đóng). Chỉ gom khối trống, không xoá cache nào.
         cx.spawn(async move |cx: &mut AsyncApp| {
             loop {

@@ -47,7 +47,7 @@ pub fn trim_working_set() -> bool {
 }
 
 /// Gom các khối trống của heap mặc định tiến trình (`HeapCompact`) để trả trang về hệ điều hành.
-/// Heap này chứa mọi cấp phát C (SQLCipher, OpenSSL, zstd…) — nằm ngoài `mimalloc`.
+/// Heap này chứa cả cấp phát Rust lẫn C (SQLCipher, OpenSSL, zstd…).
 #[cfg(target_os = "windows")]
 pub fn compact_process_heap() {
     win::compact_default_heap();

@@ -17,7 +17,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::tooltip::Tooltip;
 use serde_json::json;
 
-use crate::app::{AppStore, call_actions, media_cache, open_external, social_actions, updater_actions};
+use crate::app::{AppStore, media_cache, open_external, social_actions, sync_actions, updater_actions};
 use crate::i18n::{Lang, t};
 use crate::system::updater::{self, UpdatePhase, UpdateState};
 use crate::system::{SystemManager, sound, window_state};
@@ -6077,7 +6077,7 @@ pub fn render_sync_modal(
             false,
             pal,
             move |_, cx| {
-                call_actions::sync_start_now(st_start.clone(), cx);
+                sync_actions::sync_start_now(st_start.clone(), cx);
             },
         )
     };
@@ -6090,7 +6090,7 @@ pub fn render_sync_modal(
             true,
             pal,
             move |_, cx| {
-                call_actions::sync_cancel_now(st_cancel.clone(), cx);
+                sync_actions::sync_cancel_now(st_cancel.clone(), cx);
             },
         )
     } else {
@@ -6101,7 +6101,7 @@ pub fn render_sync_modal(
             false,
             pal,
             move |_, cx| {
-                call_actions::sync_start_full_now(st_full.clone(), cx);
+                sync_actions::sync_start_full_now(st_full.clone(), cx);
             },
         )
     };
